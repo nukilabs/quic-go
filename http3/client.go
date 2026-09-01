@@ -54,6 +54,9 @@ type ClientConn struct {
 	// It is invalid to specify any settings defined by RFC 9114 (HTTP/3) and RFC 9297 (HTTP Datagrams).
 	additionalSettings map[uint64]uint64
 
+	// additionalSettingsOrder specifies the order in which the additional settings are sent.
+	additionalSettingsOrder []uint64
+
 	// disableCompression, if true, prevents the Transport from requesting compression with an
 	// "Accept-Encoding: gzip" request header when the Request contains no existing Accept-Encoding value.
 	// If the Transport requests gzip on its own and gets a gzipped response, it's transparently
@@ -78,6 +81,8 @@ func newClientConn(
 	conn *quic.Conn,
 	enableDatagrams bool,
 	additionalSettings map[uint64]uint64,
+	additionalSettingsOrder []uint64,
+	pseudoHeaderOrder []string,
 	maxResponseHeaderBytes int,
 	disableCompression bool,
 	logger *slog.Logger,
@@ -87,18 +92,19 @@ func newClientConn(
 		qlogger = qlogTrace.AddProducer()
 	}
 	c := &ClientConn{
-		conn:               conn,
-		additionalSettings: additionalSettings,
-		disableCompression: disableCompression,
-		maxStreamID:        invalidStreamID,
-		logger:             logger,
-		qlogger:            qlogger,
+		conn:                    conn,
+		additionalSettings:      additionalSettings,
+		additionalSettingsOrder: additionalSettingsOrder,
+		disableCompression:      disableCompression,
+		maxStreamID:             invalidStreamID,
+		logger:                  logger,
+		qlogger:                 qlogger,
 	}
 	c.goAwayCtx, c.goAwayCancel = context.WithCancel(context.Background())
 	if maxResponseHeaderBytes <= 0 {
 		maxResponseHeaderBytes = defaultMaxResponseHeaderBytes
 	}
-	c.requestWriter = newRequestWriter()
+	c.requestWriter = newRequestWriter(pseudoHeaderOrder)
 	c.rawConn = newRawConn(
 		conn,
 		enableDatagrams,
@@ -113,6 +119,7 @@ func newClientConn(
 		_, err := c.rawConn.openControlStream(&settingsFrame{
 			Datagram:            enableDatagrams,
 			Other:               additionalSettings,
+			Order:               additionalSettingsOrder,
 			MaxFieldSectionSize: int64(maxResponseHeaderBytes),
 		})
 		if err != nil {
