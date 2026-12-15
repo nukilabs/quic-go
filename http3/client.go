@@ -109,6 +109,7 @@ func newClientConn(
 		conn,
 		enableDatagrams,
 		maxResponseHeaderBytes,
+		additionalSettings[SettingQpackMaxTableCapacity],
 		c.onStreamsEmpty,
 		c.handleControlStream,
 		qlogger,
@@ -129,6 +130,7 @@ func newClientConn(
 			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "")
 			return
 		}
+		c.rawConn.openQPACKStreams()
 	}()
 	return c
 }

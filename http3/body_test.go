@@ -44,7 +44,7 @@ func TestResponseBodyUnreadTrailers(t *testing.T) {
 	str.EXPECT().Read(gomock.Any()).DoAndReturn(buf.Read).AnyTimes()
 	// the trailers are rejected without being read, e.g. because they're too large
 	rb := newResponseBody(
-		newStream(str, newRawConn(nil, false, 2, nil, nil, nil, nil), nil, nil),
+		newStream(str, newRawConn(nil, false, 2, 0, nil, nil, nil, nil), nil, nil),
 		3,
 		nil,
 		make(chan struct{}),

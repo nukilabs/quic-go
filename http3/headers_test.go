@@ -842,7 +842,7 @@ func TestReadTrailerReset(t *testing.T) {
 		_, err := server.Write(slices.Concat((&headersFrame{Length: uint64(b.Len())}).Append(nil), b.Bytes()))
 		require.NoError(t, err)
 		str := newStateTrackingStream(client, &mockStreamClearer{}, nil)
-		_, err = newStream(str, newRawConn(nil, false, 1000, nil, nil, nil, nil), nil, nil).Read([]byte{0})
+		_, err = newStream(str, newRawConn(nil, false, 1000, 0, nil, nil, nil, nil), nil, nil).Read([]byte{0})
 		require.Error(t, err)
 		return str
 	}

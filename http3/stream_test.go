@@ -41,7 +41,7 @@ func TestStreamReadDataFrames(t *testing.T) {
 	clientConn, _ := newConnPair(t, withClientRecorder(&eventRecorder))
 	str := newStream(
 		qstr,
-		newRawConn(clientConn, false, 0, nil, nopControlStrHandler, &eventRecorder, nil),
+		newRawConn(clientConn, false, 0, 0, nil, nopControlStrHandler, &eventRecorder, nil),
 		nil,
 		&eventRecorder,
 	)
@@ -149,7 +149,7 @@ func TestStreamInvalidFrame(t *testing.T) {
 
 			str := newStream(
 				qstr,
-				newRawConn(clientConn, false, math.MaxInt, nil, nopControlStrHandler, nil, nil),
+				newRawConn(clientConn, false, math.MaxInt, 0, nil, nopControlStrHandler, nil, nil),
 				nil,
 				nil,
 			)
@@ -177,7 +177,7 @@ func TestStreamWrite(t *testing.T) {
 	qstr.EXPECT().Write(gomock.Any()).DoAndReturn(buf.Write).AnyTimes()
 	var eventRecorder events.Recorder
 	clientConn, _ := newConnPair(t)
-	str := newStream(qstr, newRawConn(clientConn, false, 0, nil, nopControlStrHandler, &eventRecorder, nil), nil, &eventRecorder)
+	str := newStream(qstr, newRawConn(clientConn, false, 0, 0, nil, nopControlStrHandler, &eventRecorder, nil), nil, &eventRecorder)
 	str.Write([]byte("foo"))
 	str.Write([]byte("foobar"))
 
@@ -303,7 +303,7 @@ func TestStreamCloseAfterFailedWrite(t *testing.T) {
 func TestStreamQlogWriteAfterConnectionClose(t *testing.T) {
 	clientConn, _ := newConnPair(t)
 	rec := &closeTrackingRecorder{closed: make(chan struct{})}
-	conn := newRawConn(clientConn, false, 0, nil, nopControlStrHandler, rec, nil)
+	conn := newRawConn(clientConn, false, 0, 0, nil, nopControlStrHandler, rec, nil)
 	qstr, err := clientConn.OpenStream()
 	require.NoError(t, err)
 	str := newStream(conn.TrackStream(qstr), conn, nil, rec)
@@ -328,7 +328,7 @@ func TestStreamTryWriteAll(t *testing.T) {
 
 	var eventRecorder events.Recorder
 	clientConn, _ := newConnPair(t)
-	str := newStream(qstr, newRawConn(clientConn, false, 0, nil, nopControlStrHandler, &eventRecorder, nil), nil, &eventRecorder)
+	str := newStream(qstr, newRawConn(clientConn, false, 0, 0, nil, nopControlStrHandler, &eventRecorder, nil), nil, &eventRecorder)
 	require.NoError(t, str.TryWriteAll([]byte("foobar")))
 	require.ErrorIs(t, str.TryWriteAll([]byte("blocked")), quic.ErrWouldBlock)
 
@@ -351,7 +351,7 @@ func TestRequestStream(t *testing.T) {
 	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
 	requestWriter := newRequestWriter(nil)
 	clientConn, _ := newConnPair(t)
-	conn := newRawConn(clientConn, false, math.MaxInt, nil, nopControlStrHandler, nil, nil)
+	conn := newRawConn(clientConn, false, math.MaxInt, 0, nil, nopControlStrHandler, nil, nil)
 	str := newRequestStream(
 		newStream(
 			qstr,

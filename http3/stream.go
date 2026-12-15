@@ -138,7 +138,7 @@ func (s *Stream) readTrailer(hf *headersFrame) error {
 		f := make([]qpack.HeaderField, 0, 16)
 		fields = &f
 	}
-	trailer, err := s.conn.ReadTrailer(s.frameParser, hf, fields)
+	trailer, err := s.conn.ReadTrailer(s.frameParser, s.StreamID(), hf, fields)
 	if _, ok := errors.AsType[*fieldSectionReadError](err); ok {
 		if errors.Is(err, errHeadersFrameTooLarge) {
 			maybeQlogInvalidHeadersFrame(s.qlogger, s.StreamID(), hf.Length)
@@ -232,7 +232,7 @@ func (s *Stream) readResponseHeader() (*http.Response, error) {
 		f := make([]qpack.HeaderField, 0, 16)
 		fields = &f
 	}
-	rsp, err := s.conn.ReadResponseHeader(s.frameParser, hf, fields)
+	rsp, err := s.conn.ReadResponseHeader(s.frameParser, s.StreamID(), hf, fields)
 	if _, ok := errors.AsType[*fieldSectionReadError](err); ok {
 		maybeQlogInvalidHeadersFrame(s.qlogger, s.StreamID(), hf.Length)
 		if errors.Is(err, errHeadersFrameTooLarge) {

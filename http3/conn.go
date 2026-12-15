@@ -35,7 +35,8 @@ type rawConn struct {
 	enableDatagrams bool
 
 	decoder             *qpack.Decoder
-	maxFieldSectionSize int // the SETTINGS_MAX_FIELD_SECTION_SIZE we send
+	qpackDynamicTable   bool // we advertised a non-zero SETTINGS_QPACK_MAX_TABLE_CAPACITY
+	maxFieldSectionSize int  // the SETTINGS_MAX_FIELD_SECTION_SIZE we send
 
 	streamMx sync.Mutex
 	streams  map[quic.StreamID]*stateTrackingStream
@@ -59,6 +60,7 @@ func newRawConn(
 	quicConn *quic.Conn,
 	enableDatagrams bool,
 	maxFieldSectionSize int,
+	qpackMaxTableCapacity uint64,
 	onStreamsEmpty func(),
 	controlStrHandler func(*quic.ReceiveStream, *frameParser),
 	qlogger qlogwriter.Recorder,
@@ -68,7 +70,8 @@ func newRawConn(
 		conn:                quicConn,
 		logger:              logger,
 		enableDatagrams:     enableDatagrams,
-		decoder:             qpack.NewDecoder(),
+		decoder:             qpack.NewDecoder(qpack.WithMaxTableCapacity(qpackMaxTableCapacity)),
+		qpackDynamicTable:   qpackMaxTableCapacity > 0,
 		maxFieldSectionSize: maxFieldSectionSize,
 		receivedSettings:    make(chan struct{}),
 		streams:             make(map[quic.StreamID]*stateTrackingStream),
@@ -95,13 +98,13 @@ func (c *rawConn) ReadRequestHeader(r io.Reader, hf *headersFrame, fields *[]qpa
 
 // ReadResponseHeader reads and decodes the response header section of hf from r.
 // A non-nil fields collects the decoded fields.
-func (c *rawConn) ReadResponseHeader(r io.Reader, hf *headersFrame, fields *[]qpack.HeaderField) (*http.Response, error) {
+func (c *rawConn) ReadResponseHeader(r io.Reader, id quic.StreamID, hf *headersFrame, fields *[]qpack.HeaderField) (*http.Response, error) {
 	b, err := c.readFieldSection(r, hf)
 	if err != nil {
 		return nil, err
 	}
 	rsp := &http.Response{}
-	if err := updateResponseFromHeaders(rsp, c.decoder.Decode(b), c.maxFieldSectionSize, fields); err != nil {
+	if err := updateResponseFromHeaders(rsp, c.decoder.DecodeForStream(int64(id), b), c.maxFieldSectionSize, fields); err != nil {
 		return nil, err
 	}
 	return rsp, nil
@@ -109,12 +112,12 @@ func (c *rawConn) ReadResponseHeader(r io.Reader, hf *headersFrame, fields *[]qp
 
 // ReadTrailer reads and decodes the trailer section of hf from r.
 // A non-nil fields collects the decoded fields.
-func (c *rawConn) ReadTrailer(r io.Reader, hf *headersFrame, fields *[]qpack.HeaderField) (http.Header, error) {
+func (c *rawConn) ReadTrailer(r io.Reader, id quic.StreamID, hf *headersFrame, fields *[]qpack.HeaderField) (http.Header, error) {
 	b, err := c.readFieldSection(r, hf)
 	if err != nil {
 		return nil, err
 	}
-	return parseTrailers(c.decoder.Decode(b), c.maxFieldSectionSize, fields)
+	return parseTrailers(c.decoder.DecodeForStream(int64(id), b), c.maxFieldSectionSize, fields)
 }
 
 func (c *rawConn) readFieldSection(r io.Reader, hf *headersFrame) ([]byte, error) {
@@ -174,6 +177,50 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 		return nil, err
 	}
 	return str, nil
+}
+
+// openQPACKStreams opens the QPACK encoder and decoder streams.
+// It must be called after openControlStream, so that the streams are numbered
+// the way browsers number them: control, QPACK encoder, QPACK decoder.
+//
+// Neither stream is announced to the peer until it carries an instruction:
+// the stream type is sent along with the first one. Requests are encoded
+// without the dynamic table, so the encoder stream stays silent.
+func (c *rawConn) openQPACKStreams() {
+	if !c.qpackDynamicTable {
+		return
+	}
+	if _, err := c.conn.OpenUniStream(); err != nil {
+		return
+	}
+	str, err := c.conn.OpenUniStream()
+	if err != nil {
+		return
+	}
+	c.decoder.SetDecoderStream(&typedStreamWriter{str: str, streamType: streamTypeQPACKDecoderStream})
+}
+
+// typedStreamWriter writes the type of a unidirectional stream ahead of the first write.
+type typedStreamWriter struct {
+	str        *quic.SendStream
+	streamType uint64
+	wroteType  bool
+}
+
+func (w *typedStreamWriter) Write(p []byte) (int, error) {
+	if w.wroteType {
+		return w.str.Write(p)
+	}
+	b := make([]byte, 0, 8+len(p))
+	b = quicvarint.Append(b, w.streamType)
+	typeLen := len(b)
+	b = append(b, p...)
+	n, err := w.str.Write(b)
+	if n < typeLen {
+		return 0, err
+	}
+	w.wroteType = true
+	return n - typeLen, err
 }
 
 func (c *rawConn) TrackStream(str *quic.Stream) *stateTrackingStream {
@@ -261,8 +308,13 @@ func (c *rawConn) handleUnidirectionalStream(str *quic.ReceiveStream, isServer b
 	case streamTypeQPACKEncoderStream:
 		if isFirst := c.rcvdQPACKEncoderStr.CompareAndSwap(false, true); !isFirst {
 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate QPACK encoder stream")
+			return
 		}
-		// Our QPACK implementation doesn't use the dynamic table yet.
+		// Feed the peer's instructions into the QPACK dynamic table.
+		// Without a dynamic table, the peer has nothing to send here.
+		if c.qpackDynamicTable {
+			c.decoder.ParseEncoderStream(str)
+		}
 		return
 	case streamTypeQPACKDecoderStream:
 		if isFirst := c.rcvdQPACKDecoderStr.CompareAndSwap(false, true); !isFirst {
