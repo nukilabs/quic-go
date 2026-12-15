@@ -3,11 +3,11 @@ package http3
 import (
 	"context"
 	"errors"
+	"github.com/nukilabs/http"
 	"io"
-	"net/http"
 	"sync"
 
-	"github.com/quic-go/quic-go"
+	"github.com/nukilabs/quic-go"
 )
 
 // Settingser allows waiting for and retrieving the peer's HTTP/3 settings.

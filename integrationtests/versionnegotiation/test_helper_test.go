@@ -2,18 +2,18 @@ package versionnegotiation
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"flag"
+	tls "github.com/nukilabs/utls"
 	"net"
 	"os"
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/integrationtests/tools"
-	"github.com/quic-go/quic-go/qlogwriter"
-	"github.com/quic-go/quic-go/testutils/simnet"
+	"github.com/nukilabs/quic-go"
+	"github.com/nukilabs/quic-go/integrationtests/tools"
+	"github.com/nukilabs/quic-go/qlogwriter"
+	"github.com/nukilabs/quic-go/testutils/simnet"
 
 	"github.com/stretchr/testify/require"
 )

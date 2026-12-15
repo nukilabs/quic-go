@@ -4,8 +4,8 @@ import (
 	"crypto/rand"
 	"testing"
 
-	"github.com/quic-go/quic-go/internal/israce"
-	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/nukilabs/quic-go/internal/israce"
+	"github.com/nukilabs/quic-go/internal/protocol"
 	"github.com/stretchr/testify/require"
 )
 

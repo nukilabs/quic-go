@@ -4,17 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nukilabs/http"
+	"github.com/nukilabs/http/httptrace"
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
-	"net/http/httptrace"
 	"net/textproto"
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/nukilabs/quic-go"
+	"github.com/nukilabs/quic-go/qlogwriter"
 )
 
 const (

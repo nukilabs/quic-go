@@ -2,9 +2,9 @@ package self_test
 
 import (
 	"fmt"
+	"github.com/nukilabs/http"
+	"github.com/nukilabs/http/httptest"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"testing/synctest"
 

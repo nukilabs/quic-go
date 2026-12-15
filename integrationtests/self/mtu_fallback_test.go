@@ -11,10 +11,10 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/udp"
-	"github.com/quic-go/quic-go/testutils/simnet"
+	"github.com/nukilabs/quic-go"
+	"github.com/nukilabs/quic-go/internal/protocol"
+	"github.com/nukilabs/quic-go/internal/udp"
+	"github.com/nukilabs/quic-go/testutils/simnet"
 
 	"github.com/stretchr/testify/require"
 )

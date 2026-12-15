@@ -1,8 +1,8 @@
 package protocol
 
 import (
-	"crypto/tls"
 	"fmt"
+	tls "github.com/nukilabs/utls"
 )
 
 // PacketNumberSpace is a QUIC packet number space.

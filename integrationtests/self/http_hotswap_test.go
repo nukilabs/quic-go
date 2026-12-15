@@ -1,16 +1,16 @@
 package self_test
 
 import (
+	"github.com/nukilabs/http"
 	"io"
 	"net"
-	"net/http"
 	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	"github.com/nukilabs/quic-go"
+	"github.com/nukilabs/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
 

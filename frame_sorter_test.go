@@ -8,9 +8,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nukilabs/quic-go/internal/protocol"
+	"github.com/nukilabs/quic-go/internal/wire"
 	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
 )

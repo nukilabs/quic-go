@@ -5,17 +5,17 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/nukilabs/http"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	"github.com/nukilabs/quic-go"
+	"github.com/nukilabs/quic-go/http3"
 
 	"github.com/stretchr/testify/require"
 )
