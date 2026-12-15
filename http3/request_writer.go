@@ -154,6 +154,9 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 	// Add content-length if we know it, or if it's a method that must have it,
 	// and accept-encoding for gzip, before sorting, so that they are emitted in
 	// their requested position in the header order.
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
 	if shouldSendReqContentLength(req.Method, contentLength) {
 		req.Header.Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	}

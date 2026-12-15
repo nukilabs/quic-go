@@ -37,15 +37,15 @@ find . -name '*.go' -not -path './vendor/*' -print0 \
 # the nukilabs/utls fork, which actually provides the TLS implementation used
 # here. Without this, SetCipherSuite would mutate the unused crypto/tls slices
 # (no effect on utls handshakes), and Go 1.27 rejects the nextTrafficSecret pull
-# from the standard library outright. The FIPS-only aeadAESGCMTLS13 pull is left
-# on crypto/tls intentionally: utls does not re-export it, and any TLS 1.3
-# AES-GCM AEAD is equivalent for quic-go's own packet protection.
+# from the standard library outright. The FIPS-only aeadAESGCMTLS13 pull is
+# retargeted as well: nothing links crypto/tls anymore, so the symbol would be missing.
 # Order matters: the NoAES suffix must be rewritten before its prefix.
 find . -name '*.go' -not -path './vendor/*' -print0 | xargs -0 perl -pi -e '
   s{crypto/tls\.\(\*cipherSuiteTLS13\)\.nextTrafficSecret}{github.com/nukilabs/utls.(*cipherSuiteTLS13).nextTrafficSecret}g;
   s{crypto/tls\.defaultCipherSuitesTLS13NoAES}{github.com/nukilabs/utls.defaultCipherSuitesTLS13NoAES}g;
   s{crypto/tls\.defaultCipherSuitesTLS13}{github.com/nukilabs/utls.defaultCipherSuitesTLS13}g;
   s{crypto/tls\.cipherSuitesTLS13}{github.com/nukilabs/utls.cipherSuitesTLS13}g;
+  s{crypto/tls\.aeadAESGCMTLS13}{github.com/nukilabs/utls.aeadAESGCMTLS13}g;
 '
 
 # Module path + go directive, then let the toolchain resolve requires.
