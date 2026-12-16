@@ -46,6 +46,9 @@ type payload struct {
 	numDatagramFrames int
 	ack               *wire.AckFrame
 	length            protocol.ByteCount
+	// chaos is set for packets that were chaos protected.
+	// It lists the ACK frame, the frames and the padding in the order in which they are serialized.
+	chaos []chaosItem
 }
 
 type longHeaderPacket struct {
@@ -148,6 +151,17 @@ type packetPacker struct {
 
 	numNonAckElicitingAcks int
 	qlogger                qlogwriter.Recorder
+
+	// behavior selects how packets are laid out, see packet_packer_flight.go.
+	// It is the zero value for servers.
+	behavior Behavior
+	// withoutStreamData is set while a packet is composed that must not contain STREAM frames
+	withoutStreamData bool
+	// sessionResumed says if the TLS session was resumed. It is known once the ServerHello was processed.
+	sessionResumed func() bool
+	// keepFrameOrder is set if frames are sent in the order in which they were queued.
+	// By default, the control frames of a packet are shuffled.
+	keepFrameOrder bool
 }
 
 var _ packer = &packetPacker{}
@@ -344,6 +358,27 @@ func (p *packetPacker) initialPaddingLen(frames []ackhandler.Frame, currentSize,
 	return maxPacketSize - currentSize
 }
 
+// padsDatagram says if datagrams with an Initial packet are padded by appending zero bytes, see padDatagram.
+func (p *packetPacker) padsDatagram() bool {
+	return p.perspective == protocol.PerspectiveClient && p.behavior.InitialPadding == InitialPaddingDatagram
+}
+
+// padDatagram appends zero bytes to a datagram that starts with an Initial packet, until it has the given size.
+// The padding is accounted for as part of the Initial packet.
+func (p *packetPacker) padDatagram(packet *coalescedPacket, size protocol.ByteCount) {
+	if len(packet.longHdrPackets) == 0 || packet.longHdrPackets[0].header.Type != protocol.PacketTypeInitial {
+		return
+	}
+	n := int(size) - len(packet.buffer.Data)
+	if n <= 0 {
+		return
+	}
+	l := len(packet.buffer.Data)
+	packet.buffer.Data = packet.buffer.Data[:l+n]
+	clear(packet.buffer.Data[l:])
+	packet.longHdrPackets[0].length += protocol.ByteCount(n)
+}
+
 // PackCoalescedPacket packs a new packet.
 // It packs an Initial / Handshake if there is data to send in these packet number spaces.
 // It should only be called before the handshake is confirmed.
@@ -354,10 +389,35 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 		oneRTTPacketNumber                                              protocol.PacketNumber
 		oneRTTPacketNumberLen                                           protocol.PacketNumberLen
 	)
-	// Try packing an Initial packet.
-	initialSealer, err := p.cryptoSetup.GetInitialSealer()
-	if err != nil && err != handshake.ErrKeysDropped {
-		return nil, err
+	var initialSealer sealer
+	if p.behavior.Flight == FlightNeqo && !onlyAck && !p.resumesSession() {
+		// neqo acknowledges the server's flight before it sends its Finished
+		packet, err := p.packNeqoAckDatagram(maxSize, now, v)
+		if packet != nil || err != nil {
+			return packet, err
+		}
+	}
+	if p.behavior.Flight == FlightQuiche {
+		// quiche sends every Initial and Handshake packet in a datagram of its own
+		packet, err := p.packQuicheLongHeaderPacket(onlyAck, maxSize, now, v)
+		if packet != nil || err != nil {
+			return packet, err
+		}
+	} else if p.behavior.Flight == FlightApple {
+		packet, err := p.packAppleLongHeaderPacket(onlyAck, maxSize, now, v)
+		if packet != nil || err != nil {
+			return packet, err
+		}
+	} else {
+		// Try packing an Initial packet.
+		var err error
+		initialSealer, err = p.cryptoSetup.GetInitialSealer()
+		if err != nil && err != handshake.ErrKeysDropped {
+			return nil, err
+		}
+	}
+	if initialSealer != nil && p.holdsBackInitialAck() {
+		initialSealer = nil
 	}
 	var size protocol.ByteCount
 	if initialSealer != nil {
@@ -380,7 +440,7 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 
 	// Add a Handshake packet.
 	var handshakeSealer sealer
-	if (onlyAck && size == 0) || (!onlyAck && size < maxSize-protocol.MinCoalescedPacketSize) {
+	if p.behavior.Flight != FlightQuiche && p.behavior.Flight != FlightApple && ((onlyAck && size == 0) || (!onlyAck && size < maxSize-protocol.MinCoalescedPacketSize)) {
 		var err error
 		handshakeSealer, err = p.cryptoSetup.GetHandshakeSealer()
 		if err != nil && err != handshake.ErrKeysDropped && err != handshake.ErrKeysNotYetAvailable {
@@ -421,7 +481,16 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 			connID = p.getDestConnID()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
-			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, now, v)
+			// neqo doesn't send stream data in the datagram that carries its Finished
+			p.withoutStreamData = p.behavior.Flight == FlightNeqo && len(handshakePayload.frames) > 0
+			if p.behavior.Flight == FlightApple && p.behavior.FirstRequest == FirstRequestDefault && !onlyAck {
+				// Apple's QUIC stack acknowledges the 1-RTT packets of the server's flight before it sends data
+				oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, true, now, v)
+			}
+			if oneRTTPayload.length == 0 {
+				oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, now, v)
+			}
+			p.withoutStreamData = false
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -455,8 +524,18 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 		buffer:         buffer,
 		longHdrPackets: make([]*longHeaderPacket, 0, 3),
 	}
+	// Zero bytes can't be appended to a datagram that ends with a short header packet.
+	padDatagram := p.padsDatagram() && oneRTTPayload.length == 0
+	// neqo pads the 1-RTT packet instead
+	padShortHeader := p.padsDatagram() && oneRTTPayload.length > 0 && initialPayload.length > 0
 	if initialPayload.length > 0 {
-		padding := p.initialPaddingLen(initialPayload.frames, size, maxSize)
+		var padding protocol.ByteCount
+		if !padDatagram && !padShortHeader {
+			padding = p.initialPaddingLen(initialPayload.frames, size, maxSize)
+		}
+		if p.behavior.ChaosProtection != ChaosProtectionNone {
+			initialPayload, padding = p.chaosProtect(initialPayload, padding, v)
+		}
 		cont, err := p.appendLongHeaderPacket(buffer, initialHdr, initialPayload, padding, initialSealer, v)
 		if err != nil {
 			return nil, err
@@ -477,11 +556,18 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 		}
 		packet.longHdrPackets = append(packet.longHdrPackets, longHdrPacket)
 	} else if oneRTTPayload.length > 0 {
-		shp, err := p.appendShortHeaderPacket(buffer, connID, oneRTTPacketNumber, oneRTTPacketNumberLen, kp, oneRTTPayload, 0, maxSize, oneRTTSealer, false, v)
+		var padding protocol.ByteCount
+		if padShortHeader && size < maxSize {
+			padding = maxSize - size
+		}
+		shp, err := p.appendShortHeaderPacket(buffer, connID, oneRTTPacketNumber, oneRTTPacketNumberLen, kp, oneRTTPayload, padding, maxSize, oneRTTSealer, false, v)
 		if err != nil {
 			return nil, err
 		}
 		packet.shortHdrPacket = &shp
+	}
+	if padDatagram {
+		p.padDatagram(packet, maxSize)
 	}
 	return packet, nil
 }
@@ -556,6 +642,7 @@ func (p *packetPacker) maybeGetCryptoPacket(
 	}
 
 	hdr := p.getLongHeader(encLevel, v)
+	packetLimit := maxPacketSize
 	maxPacketSize -= hdr.GetLength(v)
 
 	if ack != nil {
@@ -563,6 +650,13 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		pl.ack = ack
 		pl.length = ack.Length(v)
 		maxPacketSize -= pl.length
+	}
+	if encLevel == protocol.EncryptionInitial && hasCryptoData && p.cryptoStreamManager.initialStream.isPlanned() {
+		pl.frames = append(pl.frames, p.cryptoStreamManager.initialStream.popFrames(packetLimit, maxPacketSize, v, &p.rand)...)
+		for _, f := range pl.frames {
+			pl.length += f.Frame.Length(v)
+		}
+		return hdr, pl
 	}
 	for p.cryptoStreamManager.HasData(encLevel) {
 		f, ok := p.cryptoStreamManager.PopCryptoFrame(encLevel, maxPacketSize, v)
@@ -720,7 +814,7 @@ func (p *packetPacker) composeNextPacket(
 		}
 	}
 
-	if hasData {
+	if hasData && !p.withoutStreamData {
 		var lengthAdded protocol.ByteCount
 		startLen := len(pl.frames)
 		pl.frames, pl.streamFrames, lengthAdded = p.framer.AppendStreamFrames(pl.frames, pl.streamFrames, maxPayloadSize-pl.length, v)
@@ -797,7 +891,12 @@ func (p *packetPacker) PackPTOProbePacket(
 	packet := &coalescedPacket{buffer: buffer}
 	var padding protocol.ByteCount
 	if encLevel == protocol.EncryptionInitial {
-		padding = p.initialPaddingLen(pl.frames, size, maxPacketSize)
+		if !p.padsDatagram() {
+			padding = p.initialPaddingLen(pl.frames, size, maxPacketSize)
+		}
+		if p.behavior.ChaosProtection != ChaosProtectionNone {
+			pl, padding = p.chaosProtect(pl, padding, v)
+		}
 	}
 
 	longHdrPacket, err := p.appendLongHeaderPacket(buffer, hdr, pl, padding, sealer, v)
@@ -805,6 +904,9 @@ func (p *packetPacker) PackPTOProbePacket(
 		return nil, err
 	}
 	packet.longHdrPackets = []*longHeaderPacket{longHdrPacket}
+	if p.padsDatagram() {
+		p.padDatagram(packet, maxPacketSize)
+	}
 	return packet, nil
 }
 
@@ -961,6 +1063,9 @@ func (p *packetPacker) appendShortHeaderPacket(
 	if err != nil {
 		return shortHeaderPacket{}, err
 	}
+	if p.behavior.RandomSpinBit && p.rand.Uint32()&1 == 1 {
+		raw[0] |= 0x20 // the spin bit isn't covered by header protection
+	}
 	payloadOffset := protocol.ByteCount(len(raw))
 
 	raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
@@ -998,14 +1103,27 @@ func (p *packetPacker) appendShortHeaderPacket(
 // It modifies the order of payload.frames.
 func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen protocol.ByteCount, v protocol.Version) ([]byte, error) {
 	payloadOffset := len(raw)
-	if pl.ack != nil {
+	if pl.chaos != nil {
+		raw, err := appendChaosPayload(raw, pl.chaos, v)
+		if err != nil {
+			return nil, err
+		}
+		if payloadSize := protocol.ByteCount(len(raw)-payloadOffset) - paddingLen; payloadSize != pl.length {
+			return nil, fmt.Errorf("PacketPacker BUG: payload size inconsistent (expected %d, got %d bytes)", pl.length, payloadSize)
+		}
+		return raw, nil
+	}
+	ackAtEnd := p.behavior.FirstRequest == FirstRequestWithSetup && len(pl.streamFrames) > 0
+	if pl.ack != nil && !ackAtEnd {
 		var err error
 		raw, err = pl.ack.Append(raw, v)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if paddingLen > 0 {
+	// neqo puts the padding behind the frames
+	paddingAtEnd := (p.padsDatagram() && len(pl.streamFrames) == 0) || p.behavior.Flight == FlightApple
+	if paddingLen > 0 && !paddingAtEnd {
 		raw = append(raw, make([]byte, paddingLen)...)
 	}
 	// Randomize the order of the control frames.
@@ -1013,7 +1131,7 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 	// DATAGRAM frames are not shuffled, as this would reorder the datagrams delivered to the application.
 	// The last DATAGRAM frame also needs to stay at the end, since it might omit its length field.
 	toShuffle := pl.frames[:len(pl.frames)-pl.numDatagramFrames]
-	if len(toShuffle) > 1 {
+	if len(toShuffle) > 1 && !p.keepFrameOrder {
 		p.rand.Shuffle(
 			len(toShuffle),
 			func(i, j int) { toShuffle[i], toShuffle[j] = toShuffle[j], toShuffle[i] },
@@ -1032,6 +1150,16 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		if err != nil {
 			return nil, err
 		}
+	}
+	if pl.ack != nil && ackAtEnd {
+		var err error
+		raw, err = pl.ack.Append(raw, v)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if paddingLen > 0 && paddingAtEnd {
+		raw = append(raw, make([]byte, paddingLen)...)
 	}
 
 	if payloadSize := protocol.ByteCount(len(raw)-payloadOffset) - paddingLen; payloadSize != pl.length {

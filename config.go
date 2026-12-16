@@ -39,6 +39,9 @@ func validateConfig(config *Config) error {
 			return fmt.Errorf("invalid QUIC version: %s", v)
 		}
 	}
+	if err := config.Fingerprint.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -115,5 +118,7 @@ func populateConfig(config *Config) *Config {
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
 		Allow0RTT:                        config.Allow0RTT,
 		Tracer:                           config.Tracer,
+		ClientHelloSpec:                  config.ClientHelloSpec,
+		Fingerprint:                      config.Fingerprint,
 	}
 }

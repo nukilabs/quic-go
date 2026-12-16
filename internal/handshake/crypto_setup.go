@@ -26,7 +26,9 @@ const clientSessionStateRevision = 5
 
 type cryptoSetup struct {
 	tlsConf *tls.Config
-	conn    *tls.QUICConn
+	conn    quicConn
+	// set if the ClientHello spec could not be applied
+	clientHelloSpecErr error
 
 	events []Event
 
@@ -47,6 +49,8 @@ type cryptoSetup struct {
 
 	zeroRTTOpener LongHeaderOpener // only set for the server
 	zeroRTTSealer LongHeaderSealer // only set for the client
+	// zeroRTTStopped is set when the version changed: 0-RTT packets must not be sent in the new version (RFC 9369, Section 4.1)
+	zeroRTTStopped bool
 	// set when the server receives its first 1-RTT packet while holding 0-RTT keys
 	first1RTTPacketTime monotime.Time
 
@@ -65,11 +69,46 @@ type cryptoSetup struct {
 
 var _ CryptoSetup = &cryptoSetup{}
 
+// quicConn is the part of the TLS stack that drives the handshake.
+// It is implemented by both tls.QUICConn and tls.UQUICConn.
+type quicConn interface {
+	Start(context.Context) error
+	NextEvent() tls.QUICEvent
+	Close() error
+	HandleData(tls.QUICEncryptionLevel, []byte) error
+	SendSessionTicket(tls.QUICSessionTicketOptions) error
+	StoreSession(*tls.SessionState) error
+	ConnectionState() tls.ConnectionState
+	SetTransportParameters([]byte)
+}
+
+var (
+	_ quicConn = &tls.QUICConn{}
+	_ quicConn = &tls.UQUICConn{}
+)
+
 // NewCryptoSetupClient creates a new crypto setup for the client
 func NewCryptoSetupClient(
 	connID protocol.ConnectionID,
 	tp *wire.TransportParameters,
 	tlsConf *tls.Config,
+	enable0RTT bool,
+	rttStats *utils.RTTStats,
+	qlogger qlogwriter.Recorder,
+	logger utils.Logger,
+	version protocol.Version,
+) CryptoSetup {
+	return NewCryptoSetupClientWithSpec(connID, tp, tlsConf, nil, enable0RTT, rttStats, qlogger, logger, version)
+}
+
+// NewCryptoSetupClientWithSpec creates a new crypto setup for the client.
+// A non-nil clientHelloSpec replaces the ClientHello that crypto/tls would send.
+// An invalid spec fails the handshake when it is started.
+func NewCryptoSetupClientWithSpec(
+	connID protocol.ConnectionID,
+	tp *wire.TransportParameters,
+	tlsConf *tls.Config,
+	clientHelloSpec *tls.ClientHelloSpec,
 	enable0RTT bool,
 	rttStats *utils.RTTStats,
 	qlogger qlogwriter.Recorder,
@@ -90,12 +129,22 @@ func NewCryptoSetupClient(
 	cs.tlsConf = tlsConf
 	cs.allow0RTT = enable0RTT
 
-	cs.conn = tls.QUICClient(&tls.QUICConfig{
+	quicConf := &tls.QUICConfig{
 		TLSConfig:           tlsConf,
 		EnableSessionEvents: true,
-	})
-	cs.conn.SetTransportParameters(cs.ourParams.Marshal(protocol.PerspectiveClient))
+	}
+	if clientHelloSpec == nil {
+		cs.conn = tls.QUICClient(quicConf)
+		cs.conn.SetTransportParameters(cs.ourParams.Marshal(protocol.PerspectiveClient))
+		return cs
+	}
 
+	conn := tls.UQUICClient(quicConf, tls.HelloCustom)
+	// The preset has to be applied first: SetTransportParameters hands the transport parameters
+	// to the QUICTransportParametersExtension of the ClientHello built from it.
+	cs.clientHelloSpecErr = conn.ApplyPreset(clientHelloSpec)
+	conn.SetTransportParameters(cs.ourParams.Marshal(protocol.PerspectiveClient))
+	cs.conn = conn
 	return cs
 }
 
@@ -184,6 +233,9 @@ func (h *cryptoSetup) SetLargest1RTTAcked(pn protocol.PacketNumber) error {
 }
 
 func (h *cryptoSetup) StartHandshake(ctx context.Context) error {
+	if h.clientHelloSpecErr != nil {
+		return wrapError(h.clientHelloSpecErr)
+	}
 	err := h.conn.Start(context.WithValue(ctx, QUICVersionContextKey, h.version))
 	if err != nil {
 		return wrapError(err)
@@ -617,7 +669,7 @@ func (h *cryptoSetup) GetInitialSealer() (LongHeaderSealer, error) {
 }
 
 func (h *cryptoSetup) Get0RTTSealer() (LongHeaderSealer, error) {
-	if h.zeroRTTSealer == nil {
+	if h.zeroRTTSealer == nil || h.zeroRTTStopped {
 		return nil, ErrKeysDropped
 	}
 	return h.zeroRTTSealer, nil

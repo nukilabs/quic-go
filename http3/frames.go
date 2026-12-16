@@ -3,11 +3,11 @@ package http3
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
-	"math/big"
 
 	"github.com/nukilabs/quic-go"
 	"github.com/nukilabs/quic-go/http3/qlog"
@@ -142,7 +142,7 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 			}
 		case 0x7: // GOAWAY
 			return parseGoAwayFrame(p, l, r.NumRead, p.streamID, qlogger)
-		case 0xf0700: // PRIORITY_UPDATE for a request stream
+		case frameTypePriorityUpdateRequest: // PRIORITY_UPDATE for a request stream
 			return parsePriorityUpdateFrame(p, l, r.NumRead, p.streamID, qlogger)
 		case 0xf0701: // PRIORITY_UPDATE for a push stream
 			return nil, errPriorityUpdateForPush
@@ -322,18 +322,76 @@ func parseSettingsFrame(r io.Reader, l uint64, headerLen int, streamID quic.Stre
 }
 
 // greaseValues returns the (id, value) pair to send for a GREASE setting.
-// The id is randomized per RFC-style 0x1f*N+0x21; the value defaults to a
-// derived pseudo-random value unless the caller specified a non-zero one.
+// The id is a reserved identifier of the form 0x1f*N+0x21 (RFC 9114, Section 7.2.4.1).
+// Unless the caller specified a non-zero value, the value is random as well.
+// Like Chromium, both are derived from a random 32-bit number each.
 func greaseValues(val uint64) (uint64, uint64) {
-	n, err := rand.Int(rand.Reader, big.NewInt(1<<30))
-	if err != nil {
-		n = big.NewInt(1)
-	}
-	id := 0x1f*n.Uint64() + 0x21
+	id := greaseIdentifier(randomUint32())
 	if val == 0 {
-		return id, id % (1 << 30)
+		return id, uint64(randomUint32())
 	}
 	return id, val
+}
+
+// greaseIdentifier returns the n-th identifier reserved for greasing:
+// frame types, setting identifiers and stream types share the format (RFC 9114, Section 7.2.8).
+func greaseIdentifier(n uint32) uint64 { return 0x1f*uint64(n) + 0x21 }
+
+func randomUint32() uint32 {
+	var b [4]byte
+	_, _ = rand.Read(b[:]) // never returns an error
+	return binary.BigEndian.Uint32(b[:])
+}
+
+// GreaseFrame selects the frame of a reserved frame type (RFC 9114, Section 7.2.8)
+// that a client sends right after its SETTINGS frame.
+type GreaseFrame uint8
+
+const (
+	// GreaseFrameNone sends no such frame.
+	GreaseFrameNone GreaseFrame = iota
+	// GreaseFrameQuiche sends the frame the way Chromium does: the frame type is derived
+	// from a random 32-bit number, and the frame carries up to 3 random bytes.
+	GreaseFrameQuiche
+	// GreaseFrameNeqo sends the frame the way Firefox does: the frame type is derived
+	// from a random 57-bit number, and the frame carries up to 7 random bytes.
+	GreaseFrameNeqo
+)
+
+// appendGreaseFrame appends a frame of a reserved frame type, with a random payload.
+func appendGreaseFrame(b []byte, kind GreaseFrame) []byte {
+	var frameType uint64
+	var payloadLen int
+	switch kind {
+	case GreaseFrameQuiche:
+		n := randomUint32()
+		frameType = greaseIdentifier(n)
+		payloadLen = int(n % 4)
+	case GreaseFrameNeqo:
+		var r [9]byte
+		_, _ = rand.Read(r[:])
+		// The top 7 bits are cleared: 2 for the varint encoding, 5 to make room for the multiplication.
+		frameType = (binary.BigEndian.Uint64(r[:8])>>7)*0x1f + 0x21
+		payloadLen = int(r[8] & 0x7)
+	default:
+		return b
+	}
+	b = quicvarint.Append(b, frameType)
+	b = quicvarint.Append(b, uint64(payloadLen))
+	var payload [7]byte
+	_, _ = rand.Read(payload[:payloadLen])
+	return append(b, payload[:payloadLen]...)
+}
+
+// frameTypePriorityUpdateRequest is the type of the PRIORITY_UPDATE frame for request streams (RFC 9218, Section 7.2).
+const frameTypePriorityUpdateRequest = 0xf0700
+
+// appendPriorityUpdateFrame appends a PRIORITY_UPDATE frame for a request stream.
+func appendPriorityUpdateFrame(b []byte, id quic.StreamID, fieldValue string) []byte {
+	b = quicvarint.Append(b, frameTypePriorityUpdateRequest)
+	b = quicvarint.Append(b, uint64(quicvarint.Len(uint64(id))+len(fieldValue)))
+	b = quicvarint.Append(b, uint64(id))
+	return append(b, fieldValue...)
 }
 
 func (f *settingsFrame) Append(b []byte) []byte {

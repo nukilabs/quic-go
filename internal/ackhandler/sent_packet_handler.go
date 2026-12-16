@@ -134,6 +134,13 @@ type sentPacketHandler struct {
 	qlogger     qlogwriter.Recorder
 	lastMetrics qlog.MetricsUpdated
 	logger      utils.Logger
+
+	// see packet_numbering.go
+	numbering         PacketNumbering
+	wireNumbers       [3]wireNumbering // by packet number space, only used with separate packet number spaces
+	wireNumbersSet    bool
+	firstPacketNumber protocol.PacketNumber
+	maxDatagramSize   protocol.ByteCount // only used to estimate the number of packets in the congestion window
 }
 
 var _ SentPacketHandler = &sentPacketHandler{}
@@ -158,6 +165,8 @@ func NewSentPacketHandler(
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
 		peerAddressValidated:           pers == protocol.PerspectiveClient || clientAddressValidated,
 		pns:                            newPacketNumberGenerator(initialPN, skipPacketInitialPeriod, skipPacketMaxPeriod),
+		firstPacketNumber:              initialPN,
+		maxDatagramSize:                initialMaxDatagramSize,
 		hist:                           *newSentPacketHistory(),
 		timeThresholdEighths:           defaultTimeThresholdEighths,
 		minPNToRelaxReordering:         protocol.InvalidPacketNumber,
@@ -300,6 +309,7 @@ func (h *sentPacketHandler) SentPacket(
 	isPathMTUProbePacket bool,
 	isPathProbePacket bool,
 ) {
+	pn = h.internalPacketNumber(encLevel.PacketNumberSpace(), pn)
 	h.bytesSent += size
 	h.connStats.BytesSent.Add(uint64(size))
 	h.connStats.PacketsSent.Add(1)
@@ -424,7 +434,7 @@ func (h *sentPacketHandler) getPacketNumberSpace(space protocol.PacketNumberSpac
 }
 
 func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (bool /* contained 1-RTT packet */, error) {
-	acked1RTTPacket, err := h.receivedAck(ack, encLevel, rcvTime)
+	acked1RTTPacket, err := h.receivedAck(h.translateAck(ack, encLevel.PacketNumberSpace()), encLevel, rcvTime)
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	return acked1RTTPacket, err
 }
@@ -1094,9 +1104,11 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 	case protocol.EncryptionHandshake:
 		h.ptoMode = SendPTOHandshake
 	case protocol.Encryption1RTT:
-		// skip a packet number in order to elicit an immediate ACK
-		pn := h.PopPacketNumber(protocol.PacketNumberSpaceAppData)
-		h.hist.SkippedPacket(pn)
+		if !h.numbering.NoSkipping {
+			// skip a packet number in order to elicit an immediate ACK
+			_, pn := h.pns.Pop(false)
+			h.hist.SkippedPacket(pn)
+		}
 		h.ptoMode = SendPTOAppData
 	default:
 		return fmt.Errorf("PTO timer in unexpected encryption level: %s", encLevel)
@@ -1121,13 +1133,12 @@ func (h *sentPacketHandler) ECNMode(isShortHeaderPacket bool) protocol.ECN {
 
 func (h *sentPacketHandler) PeekPacketNumber(space protocol.PacketNumberSpace) (protocol.PacketNumber, protocol.PacketNumberLen) {
 	pnSpace := h.getPacketNumberSpace(space)
-	pn := h.pns.Peek(space == protocol.PacketNumberSpaceAppData)
-	// See section 17.1 of RFC 9000.
-	return pn, protocol.PacketNumberLengthForHeader(pn, pnSpace.largestAcked)
+	pn := h.pns.Peek(h.allowSkip(space))
+	return h.peekWirePacketNumber(space, pn), h.packetNumberLen(space, pn, pnSpace.largestAcked)
 }
 
 func (h *sentPacketHandler) PopPacketNumber(space protocol.PacketNumberSpace) protocol.PacketNumber {
-	skipped, pn := h.pns.Pop(space == protocol.PacketNumberSpaceAppData)
+	skipped, pn := h.pns.Pop(h.allowSkip(space))
 	if skipped {
 		skippedPN := pn - 1
 		h.hist.SkippedPacket(skippedPN)
@@ -1135,7 +1146,7 @@ func (h *sentPacketHandler) PopPacketNumber(space protocol.PacketNumberSpace) pr
 			h.logger.Debugf("Skipping packet number %d", skippedPN)
 		}
 	}
-	return pn
+	return h.popWirePacketNumber(space, pn)
 }
 
 func (h *sentPacketHandler) SendMode(now monotime.Time) SendMode {

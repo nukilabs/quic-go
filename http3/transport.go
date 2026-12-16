@@ -110,6 +110,28 @@ type Transport struct {
 	// If nil, the default order is used.
 	PseudoHeaderOrder []string
 
+	// GreaseFrame selects the frame of a reserved frame type that the client
+	// sends right after its SETTINGS frame. By default, no such frame is sent.
+	GreaseFrame GreaseFrame
+
+	// MaxPushID is the push ID of the MAX_PUSH_ID frame that the client sends after its SETTINGS frame,
+	// in a packet of its own. Pushes are not supported: the frame is only sent to match clients that do.
+	// If zero, no such frame is sent.
+	MaxPushID uint64
+
+	// PriorityUpdates selects if and how the client sends PRIORITY_UPDATE frames.
+	// By default, none are sent.
+	PriorityUpdates PriorityUpdates
+
+	// AnnounceQPACKStreams makes the client send the stream types of the QPACK encoder and decoder streams
+	// along with the SETTINGS frame, like Firefox does. By default, like Chromium, the client
+	// doesn't send anything on these streams until there's an instruction to send.
+	AnnounceQPACKStreams bool
+
+	// HuffmanIfShorter makes the client Huffman-encode a string in a header section
+	// only if that makes it shorter, like browsers do. By default, every string is Huffman-encoded.
+	HuffmanIfShorter bool
+
 	// MaxResponseHeaderBytes specifies a limit on how many response bytes are
 	// allowed in the server's response header.
 	// Zero means to use a default limit.
@@ -150,6 +172,16 @@ var (
 	ErrTransportClosed = errors.New("http3: transport is closed")
 )
 
+func (t *Transport) wireOptions() wireOptions {
+	return wireOptions{
+		greaseFrame:          t.GreaseFrame,
+		maxPushID:            t.MaxPushID,
+		priorityUpdates:      t.PriorityUpdates,
+		huffmanIfShorter:     t.HuffmanIfShorter,
+		announceQPACKStreams: t.AnnounceQPACKStreams,
+	}
+}
+
 func (t *Transport) init() error {
 	if t.newClientConn == nil {
 		t.newClientConn = func(conn *quic.Conn) clientConn {
@@ -159,6 +191,7 @@ func (t *Transport) init() error {
 				t.AdditionalSettings,
 				t.AdditionalSettingsOrder,
 				t.PseudoHeaderOrder,
+				t.wireOptions(),
 				t.MaxResponseHeaderBytes,
 				t.DisableCompression,
 				t.Logger,
@@ -474,6 +507,7 @@ func (t *Transport) NewClientConn(conn *quic.Conn) *ClientConn {
 		t.AdditionalSettings,
 		t.AdditionalSettingsOrder,
 		t.PseudoHeaderOrder,
+		t.wireOptions(),
 		t.MaxResponseHeaderBytes,
 		t.DisableCompression,
 		t.Logger,
@@ -502,6 +536,7 @@ func (t *Transport) NewRawClientConn(conn *quic.Conn) *RawClientConn {
 			t.AdditionalSettings,
 			t.AdditionalSettingsOrder,
 			t.PseudoHeaderOrder,
+			t.wireOptions(),
 			t.MaxResponseHeaderBytes,
 			t.DisableCompression,
 			t.Logger,

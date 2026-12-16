@@ -68,7 +68,7 @@ func testRequestWriterGzip(t *testing.T, gzip bool) {
 	req.AddCookie(&http.Cookie{Name: "foo", Value: "bar"})
 	req.AddCookie(&http.Cookie{Name: "baz", Value: "lorem ipsum"})
 
-	rw := newRequestWriter(nil)
+	rw := newRequestWriter(nil, false)
 	var eventRecorder events.Recorder
 	buf := &bytes.Buffer{}
 	require.NoError(t, rw.WriteRequestHeader(buf, req, gzip, 42, &eventRecorder))
@@ -89,7 +89,7 @@ func testRequestWriterGzip(t *testing.T, gzip bool) {
 func TestRequestWriterInvalidHostHeader(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://quic-go.net/index.html?foo=bar", nil)
 	req.Host = "foo@bar" // @ is invalid
-	rw := newRequestWriter(nil)
+	rw := newRequestWriter(nil, false)
 	require.EqualError(t,
 		rw.WriteRequestHeader(&bytes.Buffer{}, req, false, 0, nil),
 		"http3: invalid Host header",
@@ -99,7 +99,7 @@ func TestRequestWriterInvalidHostHeader(t *testing.T) {
 func TestRequestWriterInvalidHeaderValue(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://quic-go.net", nil)
 	req.Header.Set("Authorization", "Bearer secret\x00")
-	err := newRequestWriter(nil).WriteRequestHeader(&bytes.Buffer{}, req, false, 0, nil)
+	err := newRequestWriter(nil, false).WriteRequestHeader(&bytes.Buffer{}, req, false, 0, nil)
 	require.EqualError(t, err, `invalid HTTP header value for header "Authorization"`)
 }
 
@@ -108,7 +108,7 @@ func TestRequestWriterConnectionSpecificHeaders(t *testing.T) {
 	req.Header.Set("Connection", "close")
 	req.Header["Te"] = []string{"gzip", "trailers"}
 	buf := &bytes.Buffer{}
-	require.NoError(t, newRequestWriter(nil).WriteRequestHeader(buf, req, false, 0, nil))
+	require.NoError(t, newRequestWriter(nil, false).WriteRequestHeader(buf, req, false, 0, nil))
 	headers := decodeHeader(t, buf)
 	require.NotContains(t, headers, "connection")
 	require.Equal(t, []string{"trailers"}, headers["te"])
@@ -118,7 +118,7 @@ func TestRequestWriterConnect(t *testing.T) {
 	// httptest.NewRequest does not properly support the CONNECT method
 	req, err := http.NewRequest(http.MethodConnect, "https://quic-go.net/", nil)
 	require.NoError(t, err)
-	rw := newRequestWriter(nil)
+	rw := newRequestWriter(nil, false)
 	buf := &bytes.Buffer{}
 	var eventRecorder events.Recorder
 	require.NoError(t, rw.WriteRequestHeader(buf, req, false, 1337, &eventRecorder))
@@ -135,7 +135,7 @@ func TestRequestWriterExtendedConnect(t *testing.T) {
 	req, err := http.NewRequest(http.MethodConnect, "https://quic-go.net/", nil)
 	require.NoError(t, err)
 	req.Proto = "webtransport"
-	rw := newRequestWriter(nil)
+	rw := newRequestWriter(nil, false)
 	buf := &bytes.Buffer{}
 	var eventRecorder events.Recorder
 	require.NoError(t, rw.WriteRequestHeader(buf, req, false, 1234, &eventRecorder))
@@ -152,7 +152,7 @@ func TestRequestWriterExtendedConnectInvalidProtocol(t *testing.T) {
 	req, err := http.NewRequest(http.MethodConnect, "https://quic-go.net/", nil)
 	require.NoError(t, err)
 	req.Proto = "HTTP/3.0"
-	rw := newRequestWriter(nil)
+	rw := newRequestWriter(nil, false)
 	require.EqualError(t,
 		rw.WriteRequestHeader(&bytes.Buffer{}, req, false, 0, nil),
 		`invalid request :protocol "HTTP/3.0"`,
@@ -167,7 +167,7 @@ func TestRequestWriterTrailers(t *testing.T) {
 		"Content-Length": []string{"42"}, // Content-Length is not a valid trailer
 	}
 
-	rw := newRequestWriter(nil)
+	rw := newRequestWriter(nil, false)
 	buf := &bytes.Buffer{}
 	require.NoError(t, rw.WriteRequestHeader(buf, req, false, 42, nil))
 	headers := decodeHeader(t, buf)

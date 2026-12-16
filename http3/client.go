@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"net"
 	"net/textproto"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nukilabs/quic-go"
 	"github.com/nukilabs/quic-go/qlogwriter"
+	"github.com/nukilabs/quic-go/quicvarint"
 )
 
 const (
@@ -73,6 +75,22 @@ type ClientConn struct {
 	logger  *slog.Logger
 
 	requestWriter *requestWriter
+
+	// priorityUpdates selects if and how PRIORITY_UPDATE frames are sent.
+	// controlStr is set once controlStrReady is closed, unless opening the control stream failed.
+	priorityUpdates PriorityUpdates
+	controlStrReady chan struct{}
+	controlStrMx    sync.Mutex
+	controlStr      *quic.SendStream
+}
+
+// wireOptions are details of what the client sends that don't change its behavior.
+type wireOptions struct {
+	greaseFrame          GreaseFrame
+	maxPushID            uint64
+	priorityUpdates      PriorityUpdates
+	huffmanIfShorter     bool
+	announceQPACKStreams bool
 }
 
 var _ http.RoundTripper = &ClientConn{}
@@ -83,6 +101,7 @@ func newClientConn(
 	additionalSettings map[uint64]uint64,
 	additionalSettingsOrder []uint64,
 	pseudoHeaderOrder []string,
+	wireOpts wireOptions,
 	maxResponseHeaderBytes int,
 	disableCompression bool,
 	logger *slog.Logger,
@@ -99,12 +118,14 @@ func newClientConn(
 		maxStreamID:             invalidStreamID,
 		logger:                  logger,
 		qlogger:                 qlogger,
+		priorityUpdates:         wireOpts.priorityUpdates,
+		controlStrReady:         make(chan struct{}),
 	}
 	c.goAwayCtx, c.goAwayCancel = context.WithCancel(context.Background())
 	if maxResponseHeaderBytes <= 0 {
 		maxResponseHeaderBytes = defaultMaxResponseHeaderBytes
 	}
-	c.requestWriter = newRequestWriter(pseudoHeaderOrder)
+	c.requestWriter = newRequestWriter(pseudoHeaderOrder, wireOpts.huffmanIfShorter)
 	c.rawConn = newRawConn(
 		conn,
 		enableDatagrams,
@@ -115,9 +136,15 @@ func newClientConn(
 		qlogger,
 		c.logger,
 	)
+	c.rawConn.greaseFrame = wireOpts.greaseFrame
 	// send the SETTINGs frame, using 0-RTT data, if possible
 	go func() {
-		_, err := c.rawConn.openControlStream(&settingsFrame{
+		defer close(c.controlStrReady)
+		// Everything that is sent when the connection is set up goes into a single packet,
+		// which is sent ahead of the first request.
+		release := c.conn.HoldSending()
+		defer func() { release() }()
+		str, err := c.rawConn.openControlStream(&settingsFrame{
 			Datagram:            enableDatagrams,
 			Other:               additionalSettings,
 			Order:               additionalSettingsOrder,
@@ -130,7 +157,15 @@ func newClientConn(
 			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "")
 			return
 		}
-		c.rawConn.openQPACKStreams()
+		c.controlStr = str
+		c.rawConn.openQPACKStreams(wireOpts.announceQPACKStreams)
+		if wireOpts.maxPushID != 0 {
+			release()
+			release = c.conn.HoldSending()
+			b := quicvarint.Append(nil, 0xd)
+			b = quicvarint.Append(b, 2)
+			str.Write(quicvarint.AppendWithLen(b, wireOpts.maxPushID, 2))
+		}
 	}()
 	return c
 }
@@ -387,9 +422,73 @@ func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, con
 	return err
 }
 
+// sendPriorityUpdate sends a PRIORITY_UPDATE frame for a request on the control stream,
+// if the priority that the request asks for in its Priority header field isn't the default one.
+// Without that header field, [PriorityUpdatesQuiche] uses the Priority of the request.
+// It is not an error if the frame can't be sent: the server still learns the priority from the header field.
+func (c *ClientConn) sendPriorityUpdate(req *http.Request, id quic.StreamID) {
+	separator := ", "
+	switch c.priorityUpdates {
+	case PriorityUpdatesNone:
+		return
+	case PriorityUpdatesNeqo:
+		separator = ","
+	}
+	// The header map may hold the field under a non-canonical key.
+	var value string
+	for k, vv := range req.Header {
+		if len(vv) > 0 && strings.EqualFold(k, "priority") {
+			value = vv[0]
+			break
+		}
+	}
+	var urgency int8
+	var incremental bool
+	switch {
+	case value != "":
+		urgency, incremental = parsePriority(value)
+	case c.priorityUpdates == PriorityUpdatesQuiche:
+		// Chromium derives the priority from the one it assigned to the request, and did so before it
+		// started to send the Priority header field: the most important requests get urgency 0.
+		// Requests are incremental by default.
+		urgency, incremental = int8(min(req.Priority, 7)), true
+	default:
+		return
+	}
+	value = priorityFieldValue(urgency, incremental, separator)
+	if value == "" {
+		return
+	}
+	select {
+	case <-c.controlStrReady:
+	case <-c.conn.Context().Done():
+		return
+	}
+	if c.controlStr == nil {
+		return
+	}
+	b := appendPriorityUpdateFrame(make([]byte, 0, 16+len(value)), id, value)
+	c.controlStrMx.Lock()
+	defer c.controlStrMx.Unlock()
+	if _, err := c.controlStr.Write(b); err != nil && c.logger != nil {
+		c.logger.Debug("error writing PRIORITY_UPDATE frame", "error", err)
+	}
+}
+
 func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
 	trace := httptrace.ContextClientTrace(req.Context())
 	var sendingReqFailed bool
+	// The SETTINGS frame is sent in a packet of its own, ahead of the first request.
+	select {
+	case <-c.controlStrReady:
+	case <-c.conn.Context().Done():
+	}
+	// The PRIORITY_UPDATE frame, the request header and (absent a request body) the FIN
+	// are sent in a single packet. Chromium sends the PRIORITY_UPDATE frame first, Firefox the request header.
+	releaseSending := c.conn.HoldSending()
+	if c.priorityUpdates != PriorityUpdatesNeqo {
+		c.sendPriorityUpdate(req, str.StreamID())
+	}
 	if err := str.sendRequestHeader(req); err != nil {
 		traceWroteRequest(trace, err)
 		if c.logger != nil {
@@ -397,10 +496,17 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 		}
 		sendingReqFailed = true
 	}
+	if c.priorityUpdates == PriorityUpdatesNeqo && !sendingReqFailed {
+		c.sendPriorityUpdate(req, str.StreamID())
+	}
+	if sendingReqFailed || req.Body != nil {
+		releaseSending()
+	}
 	if !sendingReqFailed {
 		if req.Body == nil {
 			traceWroteRequest(trace, nil)
 			str.Close()
+			releaseSending()
 		} else {
 			// send the request body asynchronously
 			go func() {

@@ -58,6 +58,9 @@ type queuedStream struct {
 type framer struct {
 	mutex sync.Mutex
 
+	// keepStreamFrameLength is set before the first packet is sent, see [Behavior.StreamFrameLength]
+	keepStreamFrameLength bool
+
 	activeStreams         map[protocol.StreamID]queuedStream
 	retransmissionStreams map[protocol.StreamID]streamFrameGetter
 	// Streams blocked on connection flow control aren't in any queue.
@@ -313,7 +316,8 @@ retransmissions:
 
 	f.mutex.Unlock()
 
-	if lastFrame.Frame != nil {
+	// With keepStreamFrameLength, the last STREAM frame only loses its length if no other frame would fit after it.
+	if lastFrame.Frame != nil && (!f.keepStreamFrameLength || maxLen < 2) {
 		// account for the smaller size of the last STREAM frame
 		streamFrameLen -= lastFrame.Frame.Length(v)
 		lastFrame.Frame.DataLenPresent = false

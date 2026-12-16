@@ -48,6 +48,11 @@ type uniStreamSender struct {
 func (s *uniStreamSender) onHasStreamData(id protocol.StreamID, str *SendStream) {
 	s.streamSender.onHasStreamData(id, str)
 }
+func (s *uniStreamSender) onStreamWriteBlocked() {
+	if b, ok := s.streamSender.(interface{ onStreamWriteBlocked() }); ok {
+		b.onStreamWriteBlocked()
+	}
+}
 func (s *uniStreamSender) onStreamCompleted(protocol.StreamID) { s.onStreamCompletedImpl() }
 func (s *uniStreamSender) onHasStreamControlFrame(id protocol.StreamID, str streamControlFrameGetter) {
 	s.onHasStreamControlFrameImpl(id, str)

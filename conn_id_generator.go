@@ -55,6 +55,9 @@ type connIDGenerator struct {
 	statelessResetter *statelessResetter
 
 	newConnIDQueue []*wire.NewConnectionIDFrame // NEW_CONNECTION_ID frames that need to be sent
+
+	// maxIssued is the number of connection IDs issued at the same time, if not 0
+	maxIssued uint64
 }
 
 func newConnIDGenerator(
@@ -86,7 +89,11 @@ func (m *connIDGenerator) SetMaxActiveConnIDs(limit uint64) error {
 	// transport parameter.
 	// We currently don't send the preferred_address transport parameter,
 	// so we can issue (limit - 1) connection IDs.
-	for i := uint64(len(m.activeSrcConnIDs)); i < min(limit, protocol.MaxIssuedConnectionIDs); i++ {
+	maxIssued := uint64(protocol.MaxIssuedConnectionIDs)
+	if m.maxIssued > 0 {
+		maxIssued = m.maxIssued
+	}
+	for i := uint64(len(m.activeSrcConnIDs)); i < min(limit, maxIssued); i++ {
 		if err := m.issueNewConnID(); err != nil {
 			return err
 		}

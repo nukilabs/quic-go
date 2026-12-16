@@ -2,6 +2,7 @@ package ackhandler
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/nukilabs/quic-go/internal/monotime"
 	"github.com/nukilabs/quic-go/internal/protocol"
@@ -15,6 +16,30 @@ type ReceivedPacketHandler struct {
 	appDataPackets   appDataReceivedPacketTracker
 
 	lowest1RTTPacket protocol.PacketNumber
+
+	// see ReportHandshakeAckDelay
+	reportHandshakeAckDelay    bool
+	largestHandshakePacket     protocol.PacketNumber
+	largestHandshakePacketTime monotime.Time
+
+	// see ReportInitialAckDelay
+	reportInitialAckDelay    bool
+	largestInitialPacket     protocol.PacketNumber
+	largestInitialPacketTime monotime.Time
+}
+
+// ReportInitialAckDelay makes ACK frames for Initial packets report the ACK delay.
+// By default, the ACK Delay field of these frames is 0.
+func (h *ReceivedPacketHandler) ReportInitialAckDelay() {
+	h.reportInitialAckDelay = true
+	h.largestInitialPacket = protocol.InvalidPacketNumber
+}
+
+// ReportHandshakeAckDelay makes ACK frames for Handshake packets report the ACK delay.
+// By default, the ACK Delay field of these frames is 0.
+func (h *ReceivedPacketHandler) ReportHandshakeAckDelay() {
+	h.reportHandshakeAckDelay = true
+	h.largestHandshakePacket = protocol.InvalidPacketNumber
 }
 
 func NewReceivedPacketHandler(logger utils.Logger) *ReceivedPacketHandler {
@@ -35,12 +60,20 @@ func (h *ReceivedPacketHandler) ReceivedPacket(
 ) error {
 	switch encLevel {
 	case protocol.EncryptionInitial:
+		if h.reportInitialAckDelay && pn > h.largestInitialPacket {
+			h.largestInitialPacket = pn
+			h.largestInitialPacketTime = rcvTime
+		}
 		return h.initialPackets.ReceivedPacket(pn, ecn, ackEliciting)
 	case protocol.EncryptionHandshake:
 		// The Handshake packet number space might already have been dropped as a result
 		// of processing the CRYPTO frame that was contained in this packet.
 		if h.handshakePackets == nil {
 			return nil
+		}
+		if h.reportHandshakeAckDelay && pn > h.largestHandshakePacket {
+			h.largestHandshakePacket = pn
+			h.largestHandshakePacketTime = rcvTime
 		}
 		return h.handshakePackets.ReceivedPacket(pn, ecn, ackEliciting)
 	case protocol.Encryption0RTT:
@@ -77,6 +110,31 @@ func (h *ReceivedPacketHandler) DropPackets(encLevel protocol.EncryptionLevel) {
 	}
 }
 
+// SetMaxAckDelay sets the time by which ACKs for 1-RTT packets are delayed at most. It is [MaxAckDelay] by default.
+func (h *ReceivedPacketHandler) SetMaxAckDelay(d time.Duration) { h.appDataPackets.maxAckDelay = d }
+
+// SetAckFrequency applies an ACK_FREQUENCY frame sent by the peer.
+func (h *ReceivedPacketHandler) SetAckFrequency(seq uint64, packets int, maxAckDelay time.Duration) {
+	h.appDataPackets.SetAckFrequency(seq, packets, maxAckDelay)
+}
+
+// QueueAppDataAck applies an IMMEDIATE_ACK frame sent by the peer.
+func (h *ReceivedPacketHandler) QueueAppDataAck() { h.appDataPackets.QueueAck() }
+
+// DeferAppDataAck holds back a pending ACK for 1-RTT packets until ReleaseAppDataAck is called,
+// or until the deadline.
+func (h *ReceivedPacketHandler) DeferAppDataAck(deadline monotime.Time) {
+	h.appDataPackets.DeferAck(deadline)
+}
+
+// ReleaseAppDataAck queues the ACK held back by DeferAppDataAck.
+func (h *ReceivedPacketHandler) ReleaseAppDataAck() { h.appDataPackets.ReleaseDeferredAck() }
+
+// HasHandshakeAck says if there are Handshake packets that weren't acknowledged yet.
+func (h *ReceivedPacketHandler) HasHandshakeAck() bool {
+	return h.handshakePackets != nil && h.handshakePackets.hasNewAck
+}
+
 func (h *ReceivedPacketHandler) GetAlarmTimeout() monotime.Time {
 	return h.appDataPackets.GetAlarmTimeout()
 }
@@ -86,12 +144,20 @@ func (h *ReceivedPacketHandler) GetAckFrame(encLevel protocol.EncryptionLevel, n
 	switch encLevel {
 	case protocol.EncryptionInitial:
 		if h.initialPackets != nil {
-			return h.initialPackets.GetAckFrame()
+			ack := h.initialPackets.GetAckFrame()
+			if ack != nil && h.reportInitialAckDelay && ack.LargestAcked() == h.largestInitialPacket {
+				ack.DelayTime = max(0, now.Sub(h.largestInitialPacketTime))
+			}
+			return ack
 		}
 		return nil
 	case protocol.EncryptionHandshake:
 		if h.handshakePackets != nil {
-			return h.handshakePackets.GetAckFrame()
+			ack := h.handshakePackets.GetAckFrame()
+			if ack != nil && h.reportHandshakeAckDelay && ack.LargestAcked() == h.largestHandshakePacket {
+				ack.DelayTime = max(0, now.Sub(h.largestHandshakePacketTime))
+			}
+			return ack
 		}
 		return nil
 	case protocol.Encryption1RTT:

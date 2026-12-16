@@ -151,6 +151,11 @@ type initialCryptoStream struct {
 	scramble bool
 	end      protocol.ByteCount
 	cuts     [2]clientHelloCut
+
+	// layout selects how the ClientHello is laid out, see popFrames
+	layout  ClientHelloLayout
+	planned bool
+	plan    [][]cryptoRange
 }
 
 func newInitialCryptoStream(isClient bool) *initialCryptoStream {
@@ -170,10 +175,21 @@ func newInitialCryptoStream(isClient bool) *initialCryptoStream {
 	return s
 }
 
+// setLayout selects how the ClientHello is laid out. It must be called before anything is written.
+func (s *initialCryptoStream) setLayout(layout ClientHelloLayout) { s.layout = layout }
+
 func (s *initialCryptoStream) HasData() bool {
+	if s.isPlanned() {
+		// The ClientHello might be written in multiple parts.
+		// In order to lay it out, we need the entire ClientHello.
+		if !s.planned && !s.hasCompleteClientHello() {
+			return false
+		}
+		return s.baseCryptoStream.HasData()
+	}
 	// The ClientHello might be written in multiple parts.
 	// In order to correctly split the ClientHello, we need the entire ClientHello has been queued.
-	if s.scramble && s.writeOffset == 0 && s.cuts[0].start == protocol.InvalidByteCount {
+	if s.scramble && s.layout == ClientHelloDefault && s.writeOffset == 0 && s.cuts[0].start == protocol.InvalidByteCount {
 		return false
 	}
 	return s.baseCryptoStream.HasData()
@@ -181,7 +197,7 @@ func (s *initialCryptoStream) HasData() bool {
 
 func (s *initialCryptoStream) Write(p []byte) (int, error) {
 	s.writeBuf = append(s.writeBuf, p...)
-	if !s.scramble {
+	if !s.scramble || s.layout != ClientHelloDefault {
 		return len(p), nil
 	}
 	if s.cuts[0].start == protocol.InvalidByteCount {
@@ -222,11 +238,14 @@ func (s *initialCryptoStream) Write(p []byte) (int, error) {
 }
 
 func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.Frame, bool) {
+	if s.isPlanned() {
+		return s.popFrame(maxLen, v, s.popPlannedNewFrame)
+	}
 	return s.popFrame(maxLen, v, s.popNewFrame)
 }
 
 func (s *initialCryptoStream) popNewFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
-	if !s.scramble {
+	if !s.scramble || s.layout != ClientHelloDefault {
 		return s.baseCryptoStream.popNewFrame(maxLen)
 	}
 

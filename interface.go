@@ -195,6 +195,20 @@ type Config struct {
 	EnableStreamResetPartialDelivery bool
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
+
+	// ClientHelloSpec, if set, makes a client send the TLS ClientHello it describes,
+	// instead of the one crypto/tls would send. It is called once per connection attempt.
+	//
+	// The spec must contain a [tls.QUICTransportParametersExtension] without any
+	// TransportParameters: the extension is filled with the transport parameters of the connection.
+	// The ALPN protocols are taken from the spec, so they must match tls.Config.NextProtos.
+	// It has no effect for servers.
+	ClientHelloSpec func() *tls.ClientHelloSpec
+
+	// Fingerprint, if set, makes a client connection look like that of another QUIC stack,
+	// wherever the difference is visible to the peer. See [Fingerprint] for details.
+	// It has no effect for servers.
+	Fingerprint *Fingerprint
 }
 
 // ClientInfo contains information about an incoming connection attempt.

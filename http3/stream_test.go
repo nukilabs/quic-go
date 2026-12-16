@@ -349,7 +349,7 @@ func TestRequestStream(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	qstr := NewMockDatagramStream(mockCtrl)
 	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	requestWriter := newRequestWriter(nil)
+	requestWriter := newRequestWriter(nil, false)
 	clientConn, _ := newConnPair(t)
 	conn := newRawConn(clientConn, false, math.MaxInt, 0, nil, nopControlStrHandler, nil, nil)
 	str := newRequestStream(

@@ -35,8 +35,9 @@ type rawConn struct {
 	enableDatagrams bool
 
 	decoder             *qpack.Decoder
-	qpackDynamicTable   bool // we advertised a non-zero SETTINGS_QPACK_MAX_TABLE_CAPACITY
-	maxFieldSectionSize int  // the SETTINGS_MAX_FIELD_SECTION_SIZE we send
+	qpackDynamicTable   bool        // we advertised a non-zero SETTINGS_QPACK_MAX_TABLE_CAPACITY
+	maxFieldSectionSize int         // the SETTINGS_MAX_FIELD_SECTION_SIZE we send
+	greaseFrame         GreaseFrame // the frame of a reserved type sent after the SETTINGS frame
 
 	streamMx sync.Mutex
 	streams  map[quic.StreamID]*stateTrackingStream
@@ -149,6 +150,8 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 	b = quicvarint.Append(b, streamTypeControlStream)
 	typeLen := len(b)
 	b = settings.Append(b)
+	settingsLen := len(b) - typeLen
+	b = appendGreaseFrame(b, c.greaseFrame)
 	if c.qlogger != nil {
 		c.qlogger.RecordEvent(qlog.StreamTypeSet{
 			Initiator:  qlog.InitiatorLocal,
@@ -169,7 +172,7 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 		}
 		c.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: str.StreamID(),
-			Raw:      qlog.RawInfo{Length: len(b) - typeLen, PayloadLength: qlog.OmitLength},
+			Raw:      qlog.RawInfo{Length: settingsLen, PayloadLength: qlog.OmitLength},
 			Frame:    qlog.Frame{Frame: sf},
 		})
 	}
@@ -183,21 +186,34 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 // It must be called after openControlStream, so that the streams are numbered
 // the way browsers number them: control, QPACK encoder, QPACK decoder.
 //
-// Neither stream is announced to the peer until it carries an instruction:
+// Unless announce is set, neither stream is announced to the peer until it carries an instruction:
 // the stream type is sent along with the first one. Requests are encoded
 // without the dynamic table, so the encoder stream stays silent.
-func (c *rawConn) openQPACKStreams() {
-	if !c.qpackDynamicTable {
+// If announce is set, the stream types are sent right away.
+func (c *rawConn) openQPACKStreams(announce bool) {
+	if !c.qpackDynamicTable && !announce {
 		return
 	}
-	if _, err := c.conn.OpenUniStream(); err != nil {
-		return
-	}
-	str, err := c.conn.OpenUniStream()
+	encoderStr, err := c.conn.OpenUniStream()
 	if err != nil {
 		return
 	}
-	c.decoder.SetDecoderStream(&typedStreamWriter{str: str, streamType: streamTypeQPACKDecoderStream})
+	decoderStr, err := c.conn.OpenUniStream()
+	if err != nil {
+		return
+	}
+	decoderWriter := &typedStreamWriter{str: decoderStr, streamType: streamTypeQPACKDecoderStream}
+	if announce {
+		if _, err := encoderStr.Write(quicvarint.Append(nil, streamTypeQPACKEncoderStream)); err != nil {
+			return
+		}
+		if err := decoderWriter.writeType(); err != nil {
+			return
+		}
+	}
+	if c.qpackDynamicTable {
+		c.decoder.SetDecoderStream(decoderWriter)
+	}
 }
 
 // typedStreamWriter writes the type of a unidirectional stream ahead of the first write.
@@ -205,6 +221,18 @@ type typedStreamWriter struct {
 	str        *quic.SendStream
 	streamType uint64
 	wroteType  bool
+}
+
+// writeType writes the stream type, without waiting for the first write.
+func (w *typedStreamWriter) writeType() error {
+	if w.wroteType {
+		return nil
+	}
+	if _, err := w.str.Write(quicvarint.Append(nil, w.streamType)); err != nil {
+		return err
+	}
+	w.wroteType = true
+	return nil
 }
 
 func (w *typedStreamWriter) Write(p []byte) (int, error) {

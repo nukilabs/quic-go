@@ -3,9 +3,9 @@ module github.com/nukilabs/quic-go
 go 1.27
 
 require (
-	github.com/nukilabs/http v1.3.1
-	github.com/nukilabs/qpack v0.7.0
-	github.com/nukilabs/utls v1.3.3
+	github.com/nukilabs/http v1.4.0
+	github.com/nukilabs/qpack v0.8.0
+	github.com/nukilabs/utls v1.5.0
 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/mock v0.5.2
@@ -16,9 +16,9 @@ require (
 )
 
 require (
-	github.com/andybalholm/brotli v1.2.3 // indirect
 	github.com/jordanlewis/gcassert v0.0.0-20250430164644-389ef753e22e // indirect
-	github.com/klauspost/compress v1.19.2 // indirect
+	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/mod v0.42.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

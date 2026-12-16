@@ -8,6 +8,7 @@ import (
 	"fmt"
 	tls "github.com/nukilabs/utls"
 	"io"
+	"math"
 	"net"
 	"reflect"
 	"slices"
@@ -183,7 +184,9 @@ type Conn struct {
 
 	notifyReceivedPacket chan struct{}
 	sendingScheduled     chan struct{}
-	receivedPackets      receivedPacketQueue
+	// see HoldSending
+	sendHold        sendHold
+	receivedPackets receivedPacketQueue
 
 	// closeChan is used to notify the run loop that it should terminate
 	closeChan chan struct{}
@@ -196,6 +199,19 @@ type Conn struct {
 	undecryptablePackets          []receivedPacketWithChecksum // undecryptable packets, waiting for a change in encryption level
 	undecryptablePacketsToProcess []receivedPacketWithChecksum
 
+	// Only used with FlightQuiche, see flight.go.
+	rcvdHandshakePacket   bool
+	sentFirstHandshakeACK bool
+	// see handleFlight
+	flightMessages [][]byte
+	flightComplete bool
+	flightScanner  flightScanner
+	flightReleased bool
+	// earlyDataDeadline is set while the first flight waits for the application's early data
+	earlyDataDeadline monotime.Time
+	firstACKDeadline  monotime.Time // zero unless the first 1-RTT ACK is being held back
+	sentRequestData   bool          // a request went out, possibly in a 0-RTT packet: nothing holds the first 1-RTT ACK back
+
 	earlyConnReadyChan chan struct{}
 	sentFirstPacket    bool
 	droppedInitialKeys bool
@@ -205,6 +221,8 @@ type Conn struct {
 	receivedRetry       bool
 	versionNegotiated   bool
 	receivedFirstPacket bool
+	// versionSwitched says that the server selected another version that the client offered (RFC 9368, Section 2.3)
+	versionSwitched bool
 
 	blocked blockMode
 
@@ -498,13 +516,41 @@ var newClientConnection = func(
 	} else {
 		params.MaxDatagramFrameSize = protocol.InvalidByteCount
 	}
+	if list := s.config.Fingerprint.transportParameterList(); list != nil {
+		params.List = list
+		// A client that doesn't send these two parameters gets the defaults.
+		params.ActiveConnectionIDLimit = protocol.DefaultActiveConnectionIDLimit
+		params.MaxAckDelay = protocol.DefaultMaxAckDelay
+		for _, param := range list.Parameters {
+			switch param {
+			case TransportParameterActiveConnectionIDLimit:
+				params.ActiveConnectionIDLimit = protocol.MaxActiveConnectionIDs
+			case TransportParameterMaxAckDelay:
+				params.MaxAckDelay = ackhandler.MaxAckDelay + protocol.TimerGranularity
+			}
+		}
+		if d, ok := s.config.Fingerprint.maxAckDelay(); ok {
+			// keep the promise that the fixed value makes
+			params.MaxAckDelay = d
+			s.receivedPacketHandler.SetMaxAckDelay(max(d-protocol.TimerGranularity, protocol.TimerGranularity))
+		}
+		if limit, ok := list.ActiveConnectionIDLimit(); ok {
+			params.ActiveConnectionIDLimit = limit
+		}
+		s.connIDManager.maxActiveConnIDs = int(min(params.ActiveConnectionIDLimit, maxActiveConnIDsLimit))
+	}
 	if s.qlogger != nil {
 		s.qlogTransportParameters(params, protocol.PerspectiveClient)
 	}
-	cs := handshake.NewCryptoSetupClient(
+	var clientHelloSpec *tls.ClientHelloSpec
+	if s.config.ClientHelloSpec != nil {
+		clientHelloSpec = s.config.ClientHelloSpec()
+	}
+	cs := handshake.NewCryptoSetupClientWithSpec(
 		destConnID,
 		params,
 		tlsConf,
+		clientHelloSpec,
 		enable0RTT,
 		s.rttStats,
 		s.qlogger,
@@ -513,7 +559,23 @@ var newClientConnection = func(
 	)
 	s.cryptoStreamHandler = cs
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
+	packer := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
+	if s.config.Fingerprint != nil {
+		behavior := s.config.Fingerprint.Behavior
+		packer.behavior = behavior
+		packer.sessionResumed = func() bool { return cs.ConnectionState().DidResume }
+		packer.keepFrameOrder = true
+		s.framer.keepStreamFrameLength = behavior.StreamFrameLength
+		s.connIDManager.keepConnectionID = behavior.KeepConnectionID
+		s.connIDGenerator.maxIssued = uint64(min(max(behavior.IssuedConnectionIDs, 0), 16))
+		s.cryptoStreamManager.initialStream.setLayout(behavior.ClientHello)
+		ackhandler.SetPacketNumbering(s.sentPacketHandler, ackhandler.PacketNumbering{
+			NoSkipping:     true,
+			SeparateSpaces: behavior.SeparatePacketNumberSpaces,
+			Length:         behavior.PacketNumberLength,
+		})
+	}
+	s.packer = packer
 	if token != nil {
 		s.packer.SetToken(token.data)
 	}
@@ -528,7 +590,7 @@ func (c *Conn) preSetup(r *pathReceiver) {
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
 		c.config.EnableStreamResetPartialDelivery,
-		false, // ACK_FREQUENCY is not supported yet
+		c.supportsAckFrequency(),
 	)
 	c.rttStats = utils.NewRTTStats()
 	c.connFlowController = newConnectionFlowController(
@@ -567,6 +629,13 @@ func (c *Conn) preSetup(r *pathReceiver) {
 	c.creationTime = now
 
 	c.receivedPacketHandler = *ackhandler.NewReceivedPacketHandler(c.logger)
+	switch c.config.behavior(c.perspective).Flight {
+	case FlightQuiche:
+		c.receivedPacketHandler.ReportHandshakeAckDelay()
+	case FlightNeqo:
+		c.receivedPacketHandler.ReportInitialAckDelay()
+		c.receivedPacketHandler.ReportHandshakeAckDelay()
+	}
 
 	c.datagramQueue = newDatagramQueue(c.scheduleSending, c.logger, c.qlogger)
 	c.connState.Version = c.version
@@ -631,17 +700,20 @@ runLoop:
 				}
 			}
 			if processedUndecryptablePacket {
+				c.deferFirstACK()
 				// if we processed any undecryptable packets, jump to the resetting of the timers directly
 				continue
 			}
 		}
 
 		// 2nd: receive packets.
-		processed, err := c.handlePackets() // don't check receivedPackets.Len() in the run loop to avoid locking the mutex
+		processed, err := c.handleFlight() // don't check receivedPackets.Len() in the run loop to avoid locking the mutex
 		if err != nil {
 			c.setCloseError(&closeError{err: err})
 			break runLoop
 		}
+
+		c.deferFirstACK()
 
 		// We don't need to wait for new events if:
 		// * we processed packets: we probably need to send an ACK, and potentially more data
@@ -661,7 +733,7 @@ runLoop:
 			case <-c.sendingScheduled:
 			case <-sendQueueAvailable:
 			case <-c.notifyReceivedPacket:
-				wasProcessed, err := c.handlePackets()
+				wasProcessed, err := c.handleFlight()
 				if err != nil {
 					c.setCloseError(&closeError{err: err})
 					break runLoop
@@ -726,8 +798,20 @@ runLoop:
 			break runLoop
 		}
 
+		if c.waitsForEarlyData(now) {
+			continue
+		}
+
+		if !c.sendHold.beginSend() {
+			// The application is about to queue more data that belongs into the same packet.
+			// Releasing the hold schedules sending.
+			continue
+		}
+
 		c.blocked = blockModeNone // sending might set it back to true if we're congestion limited
-		if err := c.triggerSending(now); err != nil {
+		err = c.triggerSending(now)
+		c.sendHold.endSend()
+		if err != nil {
 			c.setCloseError(&closeError{err: err})
 			break runLoop
 		}
@@ -952,6 +1036,15 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 	c.undecryptablePackets = nil
 
 	c.connIDManager.SetHandshakeComplete()
+	if behavior := c.config.behavior(c.perspective); !c.sentRequestData && c.perspective == protocol.PerspectiveClient {
+		switch {
+		case behavior.Flight == FlightQuiche, behavior.FirstRequest == FirstRequestBeforeAck:
+			c.firstACKDeadline = now.Add(ackhandler.MaxAckDelay)
+		case behavior.FirstRequest == FirstRequestWithSetup:
+			c.earlyDataDeadline = now.Add(earlyDataWait)
+			time.AfterFunc(earlyDataWait, c.scheduleSending)
+		}
+	}
 	c.connIDGenerator.SetHandshakeComplete(now.Add(3 * c.rttStats.PTO(false)))
 
 	if c.qlogger != nil {
@@ -1033,6 +1126,9 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 		}
 		if processed {
 			wasProcessed = true
+		}
+		if c.shouldSendFirstHandshakeACK() {
+			break
 		}
 		// Prioritize sending of CRYPTO data.
 		// This is especially relevant when processing 0-RTT packets.
@@ -1121,7 +1217,10 @@ func (c *Conn) handleOnePacket(
 			}
 			lastConnID = hdr.DestConnectionID
 
-			if hdr.Version != c.version {
+			if hdr.Version != c.version && !c.maybeSwitchVersion(hdr, packetData) {
+				if c.queueForVersionSwitch(p, hdr, datagramPayloadChecksum) {
+					break
+				}
 				if c.qlogger != nil {
 					c.qlogger.RecordEvent(qlog.PacketDropped{
 						Raw:                     qlog.RawInfo{Length: len(data), PayloadLength: qlog.OmitLength},
@@ -1782,6 +1881,9 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 		}
 	}
 
+	if packet.encryptionLevel == protocol.EncryptionHandshake {
+		c.rcvdHandshakePacket = true
+	}
 	if c.perspective == protocol.PerspectiveServer && packet.encryptionLevel == protocol.EncryptionHandshake &&
 		!c.droppedInitialKeys {
 		// On the server side, Initial keys are dropped as soon as the first Handshake packet is received.
@@ -2032,6 +2134,10 @@ func (c *Conn) handleFrame(
 		err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, rcvTime.Add(3*c.rttStats.PTO(false)))
 	case *wire.HandshakeDoneFrame:
 		err = c.handleHandshakeDoneFrame(rcvTime)
+	case *wire.AckFrequencyFrame:
+		err = c.handleAckFrequencyFrame(frame)
+	case *wire.ImmediateAckFrame:
+		c.receivedPacketHandler.QueueAppDataAck()
 	default:
 		err = fmt.Errorf("unexpected frame type: %s", reflect.ValueOf(&frame).Elem().Type().Name())
 	}
@@ -2089,6 +2195,13 @@ func (c *Conn) handleCryptoFrame(frame *wire.CryptoFrame, encLevel protocol.Encr
 		if data == nil {
 			break
 		}
+		if c.holdsBackFlight(encLevel) {
+			c.flightMessages = append(c.flightMessages, data)
+			if c.flightScanner.scan(data) {
+				c.flightComplete = true
+			}
+			continue
+		}
 		if err := c.cryptoStreamHandler.HandleMessage(data, encLevel); err != nil {
 			return err
 		}
@@ -2111,6 +2224,7 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 			err = c.handleTransportParameters(ev.TransportParameters)
 		case handshake.EventRestoredTransportParameters:
 			c.restoreTransportParameters(ev.TransportParameters)
+			c.startEarlyDataFlight()
 			close(c.earlyConnReadyChan)
 		case handshake.EventReceived0RTTReadKeys,
 			handshake.EventReceivedHandshakeReadKeys,
@@ -2545,6 +2659,9 @@ func (c *Conn) checkTransportParameters(params *wire.TransportParameters) error 
 // checkVersionInformation implements the downgrade prevention of RFC 9368, Section 4.
 func (c *Conn) checkVersionInformation(vi wire.VersionInformation) error {
 	if vi.ChosenVersion == 0 {
+		if c.versionSwitched {
+			return fmt.Errorf("server switched to version %s without sending version_information", c.version)
+		}
 		// A client that reacted to a Version Negotiation packet must close the connection,
 		// unless it negotiated QUIC v1 (RFC 9368, Sections 4 and 8).
 		if c.perspective == protocol.PerspectiveClient && c.versionNegotiated && c.version != protocol.Version1 {
@@ -2928,6 +3045,7 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 	if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && (len(p.StreamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.Frames)) {
 		c.firstAckElicitingPacketAfterIdleSentTime = now
 	}
+	c.maybeReleaseFirstACK(p.StreamFrames)
 
 	largestAcked := protocol.InvalidPacketNumber
 	if p.Ack != nil {
@@ -2971,13 +3089,14 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 			false,
 		)
 		if c.perspective == protocol.PerspectiveClient && p.EncryptionLevel() == protocol.EncryptionHandshake &&
-			!c.droppedInitialKeys {
+			!c.droppedInitialKeys && !c.keepsInitialKeys() {
 			// On the client side, Initial keys are dropped as soon as the first Handshake packet is sent.
 			// See Section 4.9.1 of RFC 9001.
 			c.dropEncryptionLevel(protocol.EncryptionInitial, now)
 		}
 	}
 	if p := packet.shortHdrPacket; p != nil {
+		c.maybeReleaseFirstACK(p.StreamFrames)
 		if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && p.IsAckEliciting() {
 			c.firstAckElicitingPacketAfterIdleSentTime = now
 		}
@@ -3183,6 +3302,35 @@ func (c *Conn) updateStreamsBlocked(t protocol.StreamType, limit protocol.Stream
 
 func (c *Conn) onHasConnectionData() { c.scheduleSending() }
 
+// HoldSending makes the connection hold back packets until release is called.
+// Data written to different streams while sending is held is bundled into the same packet,
+// in the order in which the streams were written to, as far as it fits.
+//
+// Holds don't overlap: HoldSending waits until an earlier hold was released, and until the data
+// written during that hold was handed to the packet packer. Data written during two holds
+// therefore never shares a packet, unless a packet of the first hold couldn't be sent right away.
+//
+// It is meant to be held across a few stream writes, not for any length of time:
+// nothing is sent in the meantime, not even acknowledgments.
+// A write that is too large to be buffered needs packets to be sent to make progress,
+// and therefore ends the hold early.
+// The release function must be called exactly once.
+func (c *Conn) HoldSending() (release func()) {
+	if !c.sendHold.acquire(c.ctx.Done()) {
+		return func() {}
+	}
+	return func() {
+		c.sendHold.release()
+		c.scheduleSending()
+	}
+}
+
+func (c *Conn) onStreamWriteBlocked() {
+	if c.sendHold.breakHold() {
+		c.scheduleSending()
+	}
+}
+
 func (c *Conn) onHasStreamData(id protocol.StreamID, str *SendStream) {
 	c.framer.AddActiveStream(id, str)
 	c.scheduleSending()
@@ -3373,4 +3521,32 @@ func (c *Conn) NextConnection(ctx context.Context) (*Conn, error) {
 // connection ID length), and the size of the encryption tag.
 func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
 	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
+}
+
+// supportsAckFrequency says if the peer may send ACK_FREQUENCY and IMMEDIATE_ACK frames.
+// It may if a client's fingerprint advertises min_ack_delay.
+func (c *Conn) supportsAckFrequency() bool {
+	if c.perspective != protocol.PerspectiveClient || c.config == nil {
+		return false
+	}
+	_, ok := c.config.Fingerprint.minAckDelay()
+	return ok
+}
+
+func (c *Conn) handleAckFrequencyFrame(f *wire.AckFrequencyFrame) error {
+	minAckDelay, _ := c.config.Fingerprint.minAckDelay()
+	// The early drafts of the extension, which define the transport parameter that is advertised, call the
+	// threshold a tolerance: the number of ack-eliciting packets after which an ACK is sent. It can't be 0.
+	if f.AckElicitingThreshold == 0 {
+		return &qerr.TransportError{ErrorCode: qerr.FrameEncodingError, ErrorMessage: "ACK_FREQUENCY with a packet tolerance of 0"}
+	}
+	if f.RequestMaxAckDelay < minAckDelay {
+		return &qerr.TransportError{ErrorCode: qerr.ProtocolViolation, ErrorMessage: "ACK_FREQUENCY requests a max_ack_delay smaller than min_ack_delay"}
+	}
+	c.receivedPacketHandler.SetAckFrequency(
+		f.SequenceNumber,
+		int(min(f.AckElicitingThreshold, math.MaxInt32)),
+		min(f.RequestMaxAckDelay, protocol.MaxMaxAckDelay),
+	)
+	return nil
 }

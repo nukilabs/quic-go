@@ -49,6 +49,7 @@ type SendStream struct {
 	writeOffset  protocol.ByteCount
 
 	shutdownErr            error
+	shutdown               bool // closeForShutdown was called, also set when shutdownErr is not
 	resetErr               *StreamError
 	queuedResetStreamFrame *wire.ResetStreamFrame
 	queuedBlockedFrame     *wire.StreamDataBlockedFrame
@@ -305,6 +306,10 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		if copied {
 			s.mutex.Lock()
 			break
+		}
+		// This Write call only returns once the packer consumed the data.
+		if b, ok := s.sender.(interface{ onStreamWriteBlocked() }); ok {
+			b.onStreamWriteBlocked()
 		}
 		if deadline.IsZero() {
 			<-s.writeChan
@@ -698,7 +703,9 @@ func (s *SendStream) returnFramesToPool() {
 // Note that there is no guarantee if the peer will receive the FIN or the cancellation error first.
 func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 	s.mutex.Lock()
-	if s.shutdownErr != nil {
+	// A stream that was closed before the shutdown has no shutdownErr. It must not queue a RESET_STREAM frame
+	// either: after a 0-RTT rejection, the frame would hit the new stream that reuses the stream ID.
+	if s.shutdownErr != nil || s.shutdown {
 		s.mutex.Unlock()
 		return
 	}
@@ -918,6 +925,7 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.completed = true
+	s.shutdown = true
 	if s.shutdownErr == nil && !s.finishedWriting {
 		s.shutdownErr = err
 		s.returnFramesToPool()

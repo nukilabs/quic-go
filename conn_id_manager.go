@@ -28,7 +28,12 @@ type connIDManager struct {
 	retireQueue               []uint64             // sequence numbers whose RETIRE_CONNECTION_ID frame needs to be sent
 	retireInFlight            []uint64             // sequence numbers whose RETIRE_CONNECTION_ID frame wasn't acknowledged yet
 
-	handshakeComplete         bool
+	handshakeComplete bool
+	// keepConnectionID disables the voluntary rotation of the connection ID.
+	// Connection IDs are still retired when the peer asks for it, and used for new paths.
+	keepConnectionID bool
+	// maxActiveConnIDs is the number of connection IDs that are stored: the active_connection_id_limit
+	maxActiveConnIDs          int
 	activeSequenceNumber      uint64
 	highestRetired            uint64 // the highest Retire Prior To value received
 	activeConnectionID        protocol.ConnectionID
@@ -57,6 +62,7 @@ func newConnIDManager(
 		addStatelessResetToken:    addStatelessResetToken,
 		removeStatelessResetToken: removeStatelessResetToken,
 		queue:                     make([]newConnID, 0, protocol.MaxActiveConnectionIDs),
+		maxActiveConnIDs:          protocol.MaxActiveConnectionIDs,
 	}
 }
 
@@ -68,7 +74,7 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	if err := h.add(f); err != nil {
 		return err
 	}
-	if len(h.queue) >= protocol.MaxActiveConnectionIDs {
+	if len(h.queue) >= h.maxActiveConnIDs {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
 	if len(h.retireQueue)+len(h.retireInFlight) > maxRetiredConnIDs {
@@ -266,7 +272,7 @@ func (h *connIDManager) GetRetireConnectionIDFrame(maxLen protocol.ByteCount, v 
 }
 
 func (h *connIDManager) shouldUpdateConnID() bool {
-	if !h.handshakeComplete {
+	if !h.handshakeComplete || h.keepConnectionID {
 		return false
 	}
 	// initiate the first change as early as possible (after handshake completion)
@@ -276,7 +282,7 @@ func (h *connIDManager) shouldUpdateConnID() bool {
 	// For later changes, only change if
 	// 1. The queue of connection IDs is filled more than 50%.
 	// 2. We sent at least PacketsPerConnectionID packets
-	return 2*len(h.queue) >= protocol.MaxActiveConnectionIDs &&
+	return 2*len(h.queue) >= h.maxActiveConnIDs &&
 		h.packetsSinceLastChange >= h.packetsPerConnectionID
 }
 

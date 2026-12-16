@@ -272,7 +272,7 @@ func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsCon
 		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger),
 		tlsConf,
 		conf,
-		0,
+		conf.Fingerprint.firstPacketNumber(),
 		false,
 		use0RTT,
 		conf.Versions[0],
@@ -293,7 +293,7 @@ func (t *Transport) doDial(
 	if err != nil {
 		return nil, err
 	}
-	destConnID, err := generateConnectionIDForInitial()
+	destConnID, err := config.Fingerprint.generateDestConnIDForInitial()
 	if err != nil {
 		return nil, err
 	}

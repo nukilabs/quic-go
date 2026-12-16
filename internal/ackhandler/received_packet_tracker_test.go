@@ -186,3 +186,85 @@ func TestAppDataReceivedPacketTrackerIgnoreBelow(t *testing.T) {
 		"receivedPacketTracker BUG: ReceivedPacket called for old / duplicate packet 4",
 	)
 }
+
+func TestAppDataReceivedPacketTrackerDeferAck(t *testing.T) {
+	now := monotime.Now()
+	deadline := now.Add(MaxAckDelay)
+
+	// nothing to defer
+	tr := newAppDataReceivedPacketTracker(utils.DefaultLogger)
+	tr.DeferAck(deadline)
+	tr.ReleaseDeferredAck()
+	require.Nil(t, tr.GetAckFrame(now, true))
+	require.Zero(t, tr.GetAlarmTimeout())
+
+	// a queued ACK is held back, even if it could be bundled with other frames
+	tr = newAppDataReceivedPacketTracker(utils.DefaultLogger)
+	require.NoError(t, tr.ReceivedPacket(1, protocol.ECNNon, now.Add(-time.Second), true))
+	require.NoError(t, tr.ReceivedPacket(2, protocol.ECNNon, now.Add(-time.Second), true))
+	tr.DeferAck(deadline)
+	require.Nil(t, tr.GetAckFrame(now, true))
+	require.Nil(t, tr.GetAckFrame(now, false))
+	require.Equal(t, deadline, tr.GetAlarmTimeout())
+	// ... until it is released
+	tr.ReleaseDeferredAck()
+	ack := tr.GetAckFrame(now, true)
+	require.NotNil(t, ack)
+	require.Equal(t, protocol.PacketNumber(2), ack.LargestAcked())
+	require.Zero(t, tr.GetAlarmTimeout())
+
+	// ... or until the deadline
+	tr = newAppDataReceivedPacketTracker(utils.DefaultLogger)
+	require.NoError(t, tr.ReceivedPacket(1, protocol.ECNNon, now.Add(-time.Second), true))
+	tr.DeferAck(deadline)
+	require.Nil(t, tr.GetAckFrame(deadline.Add(-time.Millisecond), true))
+	require.NotNil(t, tr.GetAckFrame(deadline, true))
+	// releasing it afterwards doesn't queue another ACK
+	tr.ReleaseDeferredAck()
+	require.Nil(t, tr.GetAckFrame(deadline, true))
+}
+
+func TestAppDataReceivedPacketTrackerAckFrequency(t *testing.T) {
+	tr := newAppDataReceivedPacketTracker(utils.DefaultLogger)
+	tr.SetAckFrequency(1, 5, 7*time.Millisecond)
+	// a frame that was overtaken is ignored
+	tr.SetAckFrequency(0, 2, time.Millisecond)
+
+	now := monotime.Now()
+	for p := protocol.PacketNumber(1); p <= 20; p++ {
+		require.NoError(t, tr.ReceivedPacket(p, protocol.ECNNon, now, true))
+		if p%5 == 0 {
+			require.NotNil(t, tr.GetAckFrame(now, true))
+			continue
+		}
+		require.Nil(t, tr.GetAckFrame(now, true))
+		require.Equal(t, now.Add(7*time.Millisecond), tr.GetAlarmTimeout())
+	}
+
+	// the peer can go back to an ACK for every packet
+	tr.SetAckFrequency(2, 1, 7*time.Millisecond)
+	require.NoError(t, tr.ReceivedPacket(21, protocol.ECNNon, now, true))
+	require.NotNil(t, tr.GetAckFrame(now, true))
+}
+
+func TestAppDataReceivedPacketTrackerQueueAck(t *testing.T) {
+	tr := newAppDataReceivedPacketTracker(utils.DefaultLogger)
+	now := monotime.Now()
+	// nothing to acknowledge
+	tr.QueueAck()
+	require.Nil(t, tr.GetAckFrame(now, true))
+
+	require.NoError(t, tr.ReceivedPacket(1, protocol.ECNNon, now, true))
+	require.Nil(t, tr.GetAckFrame(now, true))
+	tr.QueueAck()
+	require.Zero(t, tr.GetAlarmTimeout())
+	require.NotNil(t, tr.GetAckFrame(now, true))
+}
+
+func TestReceivedPacketHandlerMaxAckDelay(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	h.SetMaxAckDelay(19 * time.Millisecond)
+	now := monotime.Now()
+	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	require.Equal(t, now.Add(19*time.Millisecond), h.GetAlarmTimeout())
+}

@@ -2132,3 +2132,28 @@ func TestSendStreamResetStreamAtRandomized(t *testing.T) {
 	require.GreaterOrEqual(t, highestOffset, reliableOffset)
 	require.Equal(t, data[:reliableOffset], received[:reliableOffset])
 }
+
+// A stream that was closed before the connection shut it down has no shutdown error.
+// It still must not queue a RESET_STREAM frame: after a 0-RTT rejection, the stream ID is used by a new stream.
+func TestSendStreamCancelAfterShutdown(t *testing.T) {
+	const streamID protocol.StreamID = 0
+	mockCtrl := gomock.NewController(t)
+	mockFC := newTestStreamFlowControllerWithSendWindow(42, protocol.MaxByteCount)
+	mockSender := NewMockStreamSender(mockCtrl)
+	str := newSendStream(context.Background(), streamID, mockSender, mockFC)
+
+	mockSender.EXPECT().onHasStreamData(streamID, str).Times(2)
+	_, err := str.Write([]byte("foobar"))
+	require.NoError(t, err)
+	require.NoError(t, str.Close())
+	frame, _, _ := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+	require.NotNil(t, frame.Frame)
+	require.True(t, frame.Frame.Fin)
+	require.True(t, mockCtrl.Satisfied())
+
+	str.closeForShutdown(assert.AnError)
+	// the mock would fail the test on onHasStreamControlFrame
+	str.CancelWrite(1234)
+	_, ok, _ := str.getControlFrame(monotime.Now())
+	require.False(t, ok)
+}

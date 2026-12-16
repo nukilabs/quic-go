@@ -31,9 +31,13 @@ type requestWriter struct {
 	pseudoHeaderOrder []string
 }
 
-func newRequestWriter(pseudoHeaderOrder []string) *requestWriter {
+func newRequestWriter(pseudoHeaderOrder []string, huffmanIfShorter bool) *requestWriter {
 	headerBuf := &bytes.Buffer{}
-	encoder := qpack.NewEncoder(headerBuf)
+	var opts []qpack.EncoderOption
+	if huffmanIfShorter {
+		opts = append(opts, qpack.WithHuffmanIfShorter())
+	}
+	encoder := qpack.NewEncoder(headerBuf, opts...)
 	return &requestWriter{
 		encoder:           encoder,
 		headerBuf:         headerBuf,
