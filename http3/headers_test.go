@@ -7,14 +7,42 @@ import (
 	"github.com/nukilabs/http"
 	"io"
 	"math"
+	"slices"
 	"testing"
 
-	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 	"github.com/nukilabs/qpack"
+	"github.com/nukilabs/quic-go"
+	"github.com/nukilabs/quic-go/http3/qlog"
+	"github.com/nukilabs/quic-go/testutils/events"
+	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 
 	"github.com/nukilabs/http/httpguts"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
+
+func TestReadHeaderBlock(t *testing.T) {
+	for _, size := range []int{1024, 16 << 10} {
+		data := bytes.Repeat([]byte("a"), size+1)
+		r := bytes.NewReader(data)
+		b, err := readHeaderBlock(r, uint64(size))
+		require.NoError(t, err)
+		require.Equal(t, data[:size], b)
+		require.Equal(t, 1, r.Len())
+
+		r.Reset(data[:size-1])
+		_, err = readHeaderBlock(r, uint64(size))
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	}
+
+	r := NewMockDatagramStream(gomock.NewController(t))
+	r.EXPECT().Read(gomock.Any()).DoAndReturn(func(b []byte) (int, error) {
+		require.Equal(t, 8<<10, cap(b))
+		return 0, io.EOF
+	})
+	_, err := readHeaderBlock(r, 1<<20)
+	require.ErrorIs(t, err, io.EOF)
+}
 
 func decodeFromSlice(headers []qpack.HeaderField) qpack.DecodeFunc {
 	var i int
@@ -25,6 +53,23 @@ func decodeFromSlice(headers []qpack.HeaderField) qpack.DecodeFunc {
 		h := headers[i]
 		i++
 		return h, nil
+	}
+}
+
+func TestHeaderCharacterValidationQlog(t *testing.T) {
+	for _, field := range []qlog.HeaderField{
+		{Name: "bad name", Value: "ok", InvalidName: true},
+		{Name: "x-example", Value: "a\r\nb", InvalidValue: true},
+		{Name: "bad name", Value: "a\r\nb", InvalidName: true, InvalidValue: true},
+	} {
+		headers := []qpack.HeaderField{{Name: ":status", Value: "200"}, {Name: field.Name, Value: field.Value}}
+		var fields []qpack.HeaderField
+		_, err := parseHeaders(decodeFromSlice(headers), false, math.MaxInt, &fields)
+		require.Error(t, err)
+		var recorder events.Recorder
+		qlogParsedHeadersFrame(&recorder, 0, &headersFrame{}, fields, err)
+		frame := recorder.Events()[0].(qlog.FrameParsed).Frame.Frame.(qlog.HeadersFrame)
+		require.Equal(t, []qlog.HeaderField{{Name: ":status", Value: "200"}, field}, frame.HeaderFields)
 	}
 }
 
@@ -46,24 +91,24 @@ func TestRequestHeaderParsing(t *testing.T) {
 				{Name: ":authority", Value: "quic-go.net:443"},
 				{Name: ":method", Value: http.MethodGet},
 				{Name: "content-length", Value: "42"},
+				{Name: "te", Value: "trailers"},
 			}
 			req, err := requestFromHeaders(decodeFromSlice(headers), math.MaxInt, nil)
 			require.NoError(t, err)
 			require.Equal(t, http.MethodGet, req.Method)
 			require.Equal(t, tc.path, req.URL.Path)
-			require.Equal(t, "quic-go.net:443", req.URL.Host)
+			require.Empty(t, req.URL.Host)
 			require.Equal(t, "HTTP/3.0", req.Proto)
 			require.Equal(t, 3, req.ProtoMajor)
 			require.Zero(t, req.ProtoMinor)
 			require.Equal(t, int64(42), req.ContentLength)
-			require.Equal(t, 1, len(req.Header))
+			require.Len(t, req.Header, 2)
 			require.Equal(t, "42", req.Header.Get("Content-Length"))
+			require.Equal(t, "trailers", req.Header.Get("Te"))
 			require.Nil(t, req.Body)
 			require.Equal(t, "quic-go.net:443", req.Host)
 			require.Equal(t, tc.path, req.RequestURI)
-			require.Equal(t, "quic-go.net", req.URL.Hostname())
-			require.Equal(t, "https", req.URL.Scheme)
-			require.Equal(t, "443", req.URL.Port())
+			require.Empty(t, req.URL.Scheme)
 		})
 	}
 }
@@ -79,12 +124,13 @@ func TestRequestHeaderParsingWithHostHeader(t *testing.T) {
 	req, err := requestFromHeaders(decodeFromSlice(headers), math.MaxInt, nil)
 	require.NoError(t, err)
 	require.Equal(t, "quic-go.net", req.Host)
-	require.Equal(t, "quic-go.net", req.URL.Host)
+	require.Empty(t, req.URL.Host)
 }
 
 func TestRequestHeadersContentLength(t *testing.T) {
 	t.Run("no content length", func(t *testing.T) {
 		headers := []qpack.HeaderField{
+			{Name: ":scheme", Value: "https"},
 			{Name: ":path", Value: "/"},
 			{Name: ":authority", Value: "quic-go.net"},
 			{Name: ":method", Value: http.MethodGet},
@@ -96,6 +142,7 @@ func TestRequestHeadersContentLength(t *testing.T) {
 
 	t.Run("multiple content lengths", func(t *testing.T) {
 		headers := []qpack.HeaderField{
+			{Name: ":scheme", Value: "https"},
 			{Name: ":path", Value: "/"},
 			{Name: ":authority", Value: "quic-go.net"},
 			{Name: ":method", Value: http.MethodGet},
@@ -324,7 +371,49 @@ func TestRequestHeadersValidation(t *testing.T) {
 				{Name: ":authority", Value: "quic-go.net"},
 				{Name: ":method", Value: http.MethodGet},
 			},
-			errContains: "invalid request URI",
+			err: `invalid :path: "invalid path"`,
+		},
+		{
+			name: "absolute URI in :path",
+			headers: []qpack.HeaderField{
+				{Name: ":scheme", Value: "https"},
+				{Name: ":path", Value: "https://attacker.example/foo"},
+				{Name: ":authority", Value: "quic-go.net"},
+				{Name: ":method", Value: http.MethodGet},
+			},
+			err: `invalid :path: "https://attacker.example/foo"`,
+		},
+		{
+			name: "absolute URI in :path for Extended CONNECT",
+			headers: []qpack.HeaderField{
+				{Name: ":protocol", Value: "webtransport"},
+				{Name: ":scheme", Value: "https"},
+				{Name: ":path", Value: "https://attacker.example/foo"},
+				{Name: ":authority", Value: "quic-go.net"},
+				{Name: ":method", Value: http.MethodConnect},
+			},
+			err: `invalid :path: "https://attacker.example/foo"`,
+		},
+		{
+			name: "asterisk-form for non-OPTIONS request",
+			headers: []qpack.HeaderField{
+				{Name: ":scheme", Value: "https"},
+				{Name: ":path", Value: "*"},
+				{Name: ":authority", Value: "quic-go.net"},
+				{Name: ":method", Value: http.MethodGet},
+			},
+			err: `invalid :path: "*"`,
+		},
+		{
+			name: "asterisk-form for Extended CONNECT",
+			headers: []qpack.HeaderField{
+				{Name: ":protocol", Value: "webtransport"},
+				{Name: ":scheme", Value: "https"},
+				{Name: ":path", Value: "*"},
+				{Name: ":authority", Value: "quic-go.net"},
+				{Name: ":method", Value: http.MethodConnect},
+			},
+			err: `invalid :path: "*"`,
 		},
 		{
 			name: "userinfo in :authority",
@@ -335,6 +424,35 @@ func TestRequestHeadersValidation(t *testing.T) {
 				{Name: ":method", Value: http.MethodGet},
 			},
 			err: "userinfo is not allowed in :authority",
+		},
+		{
+			name: "invalid :authority",
+			headers: []qpack.HeaderField{
+				{Name: ":scheme", Value: "https"},
+				{Name: ":path", Value: "/foo"},
+				{Name: ":authority", Value: "quic-go.net/foo"},
+				{Name: ":method", Value: http.MethodGet},
+			},
+			err: `invalid :authority: "quic-go.net/foo"`,
+		},
+		{
+			name: "missing :scheme",
+			headers: []qpack.HeaderField{
+				{Name: ":path", Value: "/foo"},
+				{Name: ":authority", Value: "user@quic-go.net"},
+				{Name: ":method", Value: http.MethodGet},
+			},
+			err: `invalid :scheme: ""`,
+		},
+		{
+			name: "non-HTTP :scheme",
+			headers: []qpack.HeaderField{
+				{Name: ":scheme", Value: "ftp"},
+				{Name: ":path", Value: "/foo"},
+				{Name: ":authority", Value: "user@quic-go.net"},
+				{Name: ":method", Value: http.MethodGet},
+			},
+			err: `invalid :scheme: "ftp"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -352,6 +470,7 @@ func TestRequestHeadersValidation(t *testing.T) {
 
 func TestCookieHeader(t *testing.T) {
 	headers := []qpack.HeaderField{
+		{Name: ":scheme", Value: "https"},
 		{Name: ":path", Value: "/foo"},
 		{Name: ":authority", Value: "quic-go.net"},
 		{Name: ":method", Value: http.MethodGet},
@@ -367,6 +486,7 @@ func TestCookieHeader(t *testing.T) {
 
 func TestHeadersConcatenation(t *testing.T) {
 	headers := []qpack.HeaderField{
+		{Name: ":scheme", Value: "https"},
 		{Name: ":path", Value: "/foo"},
 		{Name: ":authority", Value: "quic-go.net"},
 		{Name: ":method", Value: http.MethodGet},
@@ -392,6 +512,9 @@ func TestRequestHeadersConnect(t *testing.T) {
 	require.Equal(t, http.MethodConnect, req.Method)
 	require.Equal(t, "HTTP/3.0", req.Proto)
 	require.Equal(t, "quic-go.net:443", req.RequestURI)
+	require.Equal(t, "quic-go.net:443", req.URL.Host)
+	require.Empty(t, req.URL.Scheme)
+	require.Empty(t, req.URL.Path)
 }
 
 func TestRequestHeadersConnectValidation(t *testing.T) {
@@ -465,7 +588,11 @@ func TestRequestHeadersExtendedConnect(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.MethodConnect, req.Method)
 	require.Equal(t, "webtransport", req.Proto)
-	require.Equal(t, "ftp://quic-go.net/foo?val=1337", req.URL.String())
+	require.Equal(t, "quic-go.net", req.Host)
+	require.Equal(t, "/foo?val=1337", req.RequestURI)
+	require.Equal(t, "/foo?val=1337", req.URL.String())
+	require.Empty(t, req.URL.Scheme)
+	require.Empty(t, req.URL.Host)
 	require.Equal(t, "1337", req.URL.Query().Get("val"))
 	require.Empty(t, req.Header)
 }
@@ -504,7 +631,7 @@ func TestResponseHeaderParsing(t *testing.T) {
 	require.Equal(t, 3, rsp.ProtoMajor)
 	require.Zero(t, rsp.ProtoMinor)
 	require.Equal(t, int64(42), rsp.ContentLength)
-	require.Equal(t, 1, len(rsp.Header))
+	require.Len(t, rsp.Header, 1)
 	require.Equal(t, "42", rsp.Header.Get("Content-Length"))
 	require.Nil(t, rsp.Body)
 	require.Equal(t, 200, rsp.StatusCode)
@@ -513,10 +640,9 @@ func TestResponseHeaderParsing(t *testing.T) {
 
 func TestResponseHeaderParsingValidation(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		headers     []qpack.HeaderField
-		err         string
-		errContains string
+		name    string
+		headers []qpack.HeaderField
+		err     string
 	}{
 		{
 			name: "missing :status",
@@ -524,13 +650,6 @@ func TestResponseHeaderParsingValidation(t *testing.T) {
 				{Name: "content-length", Value: "42"},
 			},
 			err: "missing :status field",
-		},
-		{
-			name: "invalid status code",
-			headers: []qpack.HeaderField{
-				{Name: ":status", Value: "foobar"},
-			},
-			errContains: "invalid status code",
 		},
 		{
 			name: ":method header field", // :method is a request pseudo header
@@ -550,12 +669,15 @@ func TestResponseHeaderParsingValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := updateResponseFromHeaders(&http.Response{}, decodeFromSlice(tc.headers), math.MaxInt, nil)
-			if tc.errContains != "" {
-				require.ErrorContains(t, err, tc.errContains)
-			}
-			if tc.err != "" {
-				require.EqualError(t, err, tc.err)
-			}
+			require.EqualError(t, err, tc.err)
+		})
+	}
+
+	for _, status := range []string{"foobar", "+200", "0200", "-1", "99", "600"} {
+		t.Run("invalid status code "+status, func(t *testing.T) {
+			headers := []qpack.HeaderField{{Name: ":status", Value: status}}
+			err := updateResponseFromHeaders(&http.Response{}, decodeFromSlice(headers), math.MaxInt, nil)
+			require.EqualError(t, err, fmt.Sprintf("invalid status code: %q", status))
 		})
 	}
 
@@ -575,7 +697,7 @@ func TestResponseHeaderParsingValidation(t *testing.T) {
 				{Name: tc.invalidField, Value: "some-value"},
 			}
 			err := updateResponseFromHeaders(&http.Response{}, decodeFromSlice(headers), math.MaxInt, nil)
-			require.EqualError(t, err, fmt.Sprintf("invalid header field name: %q", tc.invalidField))
+			require.EqualError(t, err, fmt.Sprintf(`invalid connection-specific header field %s: "some-value"`, tc.invalidField))
 		})
 	}
 }
@@ -588,7 +710,7 @@ func TestResponseTrailerFields(t *testing.T) {
 	}
 	var rsp http.Response
 	require.NoError(t, updateResponseFromHeaders(&rsp, decodeFromSlice(headers), math.MaxInt, nil))
-	require.Equal(t, 0, len(rsp.Header))
+	require.Empty(t, rsp.Header)
 	require.Equal(t, http.Header(map[string][]string{
 		"Trailer1": nil,
 		"Trailer2": nil,
@@ -597,18 +719,14 @@ func TestResponseTrailerFields(t *testing.T) {
 }
 
 func TestResponseTrailerParsingTE(t *testing.T) {
+	// TE is only allowed in request headers
 	headers := []qpack.HeaderField{
 		{Name: ":status", Value: "404"},
 		{Name: "te", Value: "trailers"},
 	}
-	require.NoError(t, updateResponseFromHeaders(&http.Response{}, decodeFromSlice(headers), math.MaxInt, nil))
-	headers = []qpack.HeaderField{
-		{Name: ":status", Value: "404"},
-		{Name: "te", Value: "not-trailers"},
-	}
 	require.EqualError(t,
 		updateResponseFromHeaders(&http.Response{}, decodeFromSlice(headers), math.MaxInt, nil),
-		`invalid TE header field value: "not-trailers"`)
+		`invalid connection-specific header field te: "trailers"`)
 }
 
 func TestResponseTrailerParsing(t *testing.T) {
@@ -669,14 +787,14 @@ func TestResponseTrailerParsingValidation(t *testing.T) {
 			headers: []qpack.HeaderField{
 				{Name: "connection", Value: "close"},
 			},
-			err: `invalid header field name: "connection"`,
+			err: `invalid connection-specific header field connection: "close"`,
 		},
 		{
 			name: "invalid te field value",
 			headers: []qpack.HeaderField{
 				{Name: "te", Value: "gzip"},
 			},
-			err: `invalid TE header field value: "gzip"`,
+			err: `invalid connection-specific header field te: "gzip"`,
 		},
 		{
 			name: "invalid trailer field",
@@ -713,6 +831,33 @@ func TestResponseTrailerParsingValidation(t *testing.T) {
 	}
 }
 
+func TestReadTrailerReset(t *testing.T) {
+	decode := func(t *testing.T, fields ...qpack.HeaderField) *stateTrackingStream {
+		client, server := newStreamPair(t)
+		var b bytes.Buffer
+		enc := qpack.NewEncoder(&b)
+		for _, f := range fields {
+			require.NoError(t, enc.WriteField(f))
+		}
+		_, err := server.Write(slices.Concat((&headersFrame{Length: uint64(b.Len())}).Append(nil), b.Bytes()))
+		require.NoError(t, err)
+		str := newStateTrackingStream(client, &mockStreamClearer{}, nil)
+		_, err = newStream(str, newRawConn(nil, false, 1000, 0, nil, nil, nil, nil), nil, nil).Read([]byte{0})
+		require.Error(t, err)
+		return str
+	}
+
+	// pseudo-header fields are not allowed in trailers
+	str := decode(t, qpack.HeaderField{Name: ":path", Value: "/"})
+	_, err := str.Write([]byte("foo"))
+	require.ErrorIs(t, err, &quic.StreamError{StreamID: str.StreamID(), ErrorCode: quic.StreamErrorCode(ErrCodeMessageError)})
+
+	// small on the wire, but exceeding the size limit once decoded
+	str = decode(t, slices.Repeat([]qpack.HeaderField{{Name: "a", Value: "b"}}, 40)...)
+	_, err = str.Write([]byte("foo"))
+	require.NoError(t, err)
+}
+
 func TestQpackError(t *testing.T) {
 	buf := &bytes.Buffer{}
 	enc := qpack.NewEncoder(buf)
@@ -735,6 +880,7 @@ func TestQpackError(t *testing.T) {
 }
 
 var benchmarkRequestHeaders = []qpack.HeaderField{
+	{Name: ":scheme", Value: "https"},
 	{Name: ":path", Value: "/api/v1/users/12345"},
 	{Name: ":authority", Value: "quic-go.net"},
 	{Name: ":method", Value: http.MethodPost},
@@ -890,7 +1036,7 @@ func requireValidFuzzHeader(t *testing.T, h http.Header, context string) {
 			require.Truef(t, httpguts.ValidHeaderFieldValue(value), "%s contains invalid header field value for %q: %q", context, name, value)
 		}
 	}
-	for _, name := range invalidHeaderFields {
+	for _, name := range []string{"connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"} {
 		require.Emptyf(t, h.Get(name), "%s contains connection-specific header %q", context, name)
 	}
 	if te := h.Values("Te"); len(te) > 0 {

@@ -75,6 +75,9 @@ func (h *receivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber)
 	return h.packetHistory.IsPotentiallyDuplicate(pn)
 }
 
+// MaxAckDelay is the maximum time by which we delay sending ACKs.
+const MaxAckDelay = 25 * time.Millisecond
+
 // number of ack-eliciting packets received before sending an ACK
 const packetsBeforeAck = 2
 
@@ -88,11 +91,17 @@ type appDataReceivedPacketTracker struct {
 	largestObserved protocol.PacketNumber
 	ignoreBelow     protocol.PacketNumber
 
-	maxAckDelay time.Duration
-	ackQueued   bool // true if we need send a new ACK
+	ackQueued bool // true if we need send a new ACK
 
 	ackElicitingPacketsReceivedSinceLastAck int
 	ackAlarm                                monotime.Time
+	ackDeferred                             bool // the ACK is held back until ReleaseDeferredAck is called
+
+	maxAckDelay      time.Duration
+	packetsBeforeAck int
+	// set when the peer changed how we acknowledge its packets, see SetAckFrequency
+	ackFrequencySet bool
+	ackFrequencySeq uint64
 
 	logger utils.Logger
 }
@@ -100,7 +109,8 @@ type appDataReceivedPacketTracker struct {
 func newAppDataReceivedPacketTracker(logger utils.Logger) *appDataReceivedPacketTracker {
 	h := &appDataReceivedPacketTracker{
 		receivedPacketTracker: *newReceivedPacketTracker(),
-		maxAckDelay:           protocol.MaxAckDelay,
+		maxAckDelay:           MaxAckDelay,
+		packetsBeforeAck:      packetsBeforeAck,
 		logger:                logger,
 	}
 	return h
@@ -131,6 +141,27 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 		}
 	}
 	return nil
+}
+
+// SetAckFrequency applies an ACK_FREQUENCY frame: an ACK is sent after every packets ack-eliciting packets,
+// and after maxAckDelay at the latest. Frames that were overtaken by a newer one are ignored.
+func (h *appDataReceivedPacketTracker) SetAckFrequency(seq uint64, packets int, maxAckDelay time.Duration) {
+	if h.ackFrequencySet && seq < h.ackFrequencySeq {
+		return
+	}
+	h.ackFrequencySet = true
+	h.ackFrequencySeq = seq
+	h.packetsBeforeAck = packets
+	h.maxAckDelay = maxAckDelay
+}
+
+// QueueAck makes the next packet carry an ACK, if there's anything to acknowledge.
+func (h *appDataReceivedPacketTracker) QueueAck() {
+	if h.ackElicitingPacketsReceivedSinceLastAck == 0 {
+		return
+	}
+	h.ackQueued = true
+	h.ackAlarm = 0
 }
 
 // IgnoreBelow sets a lower limit for acknowledging packets.
@@ -184,9 +215,9 @@ func (h *appDataReceivedPacketTracker) shouldQueueACK(pn protocol.PacketNumber, 
 	}
 
 	// send an ACK every 2 ack-eliciting packets
-	if h.ackElicitingPacketsReceivedSinceLastAck >= packetsBeforeAck {
+	if h.ackElicitingPacketsReceivedSinceLastAck >= h.packetsBeforeAck {
 		if h.logger.Debug() {
-			h.logger.Debugf("\tQueueing ACK because packet %d packets were received after the last ACK (using initial threshold: %d).", h.ackElicitingPacketsReceivedSinceLastAck, packetsBeforeAck)
+			h.logger.Debugf("\tQueueing ACK because packet %d packets were received after the last ACK (using initial threshold: %d).", h.ackElicitingPacketsReceivedSinceLastAck, h.packetsBeforeAck)
 		}
 		return true
 	}
@@ -206,6 +237,10 @@ func (h *appDataReceivedPacketTracker) shouldQueueACK(pn protocol.PacketNumber, 
 }
 
 func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueued bool) *wire.AckFrame {
+	// A deferred ACK is not bundled with other frames either.
+	if h.ackDeferred && !h.ackQueued && h.ackAlarm.After(now) {
+		return nil
+	}
 	if onlyIfQueued && !h.ackQueued {
 		if h.ackAlarm.IsZero() || h.ackAlarm.After(now) {
 			return nil
@@ -221,8 +256,33 @@ func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueu
 	ack.DelayTime = max(0, now.Sub(h.largestObservedRcvdTime))
 	h.ackQueued = false
 	h.ackAlarm = 0
+	h.ackDeferred = false
 	h.ackElicitingPacketsReceivedSinceLastAck = 0
 	return ack
+}
+
+// DeferAck holds back a pending ACK until ReleaseDeferredAck is called, but not for longer than until the deadline.
+// Packets received in the meantime are acknowledged according to the usual rules.
+func (h *appDataReceivedPacketTracker) DeferAck(deadline monotime.Time) {
+	if !h.ackQueued && h.ackAlarm.IsZero() {
+		return
+	}
+	// Once the deadline has passed, GetAckFrame returns the ACK frame.
+	h.ackQueued = false
+	h.ackAlarm = deadline
+	h.ackDeferred = true
+}
+
+// ReleaseDeferredAck queues the ACK that was held back by DeferAck.
+func (h *appDataReceivedPacketTracker) ReleaseDeferredAck() {
+	if !h.ackDeferred {
+		return
+	}
+	h.ackDeferred = false
+	if !h.ackAlarm.IsZero() {
+		h.ackQueued = true
+		h.ackAlarm = 0
+	}
 }
 
 func (h *appDataReceivedPacketTracker) GetAlarmTimeout() monotime.Time { return h.ackAlarm }

@@ -43,3 +43,37 @@ func parsePriority(value string) (urgency int8, incremental bool) {
 	}
 	return urgency, incremental
 }
+
+// PriorityUpdates selects if and how a client sends PRIORITY_UPDATE frames (RFC 9218, Section 7).
+// A frame is sent for every request whose Priority header field differs from the default priority.
+// With [PriorityUpdatesQuiche], a request without that header field gets one according to its Priority.
+// It is sent in the same packet as the request.
+type PriorityUpdates uint8
+
+const (
+	// PriorityUpdatesNone sends no PRIORITY_UPDATE frames.
+	PriorityUpdatesNone PriorityUpdates = iota
+	// PriorityUpdatesQuiche sends them the way Chromium does:
+	// ahead of the request, with a priority like "u=0, i".
+	PriorityUpdatesQuiche
+	// PriorityUpdatesNeqo sends them the way Firefox does:
+	// after the header section of the request, with a priority like "u=0,i".
+	PriorityUpdatesNeqo
+)
+
+// priorityFieldValue serializes a priority for a PRIORITY_UPDATE frame.
+// Parameters that have their default value are omitted.
+// Chromium separates the parameters by a comma and a space, Firefox by a comma.
+func priorityFieldValue(urgency int8, incremental bool, separator string) string {
+	var value string
+	if urgency != defaultPriorityUrgency {
+		value = "u=" + string(rune('0'+urgency))
+	}
+	if incremental {
+		if value != "" {
+			value += separator
+		}
+		value += "i"
+	}
+	return value
+}

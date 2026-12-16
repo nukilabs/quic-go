@@ -130,15 +130,35 @@ func TestPacketDuplicateDetection(t *testing.T) {
 
 	for _, encLevel := range encLevels {
 		// first, packet 3 is not a duplicate
-		require.False(t, handler.IsPotentiallyDuplicate(3, encLevel))
+		require.False(t, handler.IsPotentiallyDuplicate(3, encLevel.PacketNumberSpace()))
 		require.NoError(t, handler.ReceivedPacket(3, protocol.ECNNon, encLevel, sendTime, true))
 		// now packet 3 is considered a duplicate
-		require.True(t, handler.IsPotentiallyDuplicate(3, encLevel))
+		require.True(t, handler.IsPotentiallyDuplicate(3, encLevel.PacketNumberSpace()))
 	}
 
 	// 1-RTT
-	require.True(t, handler.IsPotentiallyDuplicate(3, protocol.Encryption1RTT))
-	require.False(t, handler.IsPotentiallyDuplicate(4, protocol.Encryption1RTT))
+	require.True(t, handler.IsPotentiallyDuplicate(3, protocol.PacketNumberSpaceAppData))
+	require.False(t, handler.IsPotentiallyDuplicate(4, protocol.PacketNumberSpaceAppData))
 	require.NoError(t, handler.ReceivedPacket(4, protocol.ECNNon, protocol.Encryption1RTT, sendTime, true))
-	require.True(t, handler.IsPotentiallyDuplicate(4, protocol.Encryption1RTT))
+	require.True(t, handler.IsPotentiallyDuplicate(4, protocol.PacketNumberSpaceAppData))
+}
+
+func TestReceivedPacketHandlerHandshakeAckDelay(t *testing.T) {
+	now := monotime.Now()
+
+	// by default, ACKs for Handshake packets don't report a delay
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.EncryptionHandshake, now, true))
+	ack := h.GetAckFrame(protocol.EncryptionHandshake, now.Add(time.Millisecond), true)
+	require.NotNil(t, ack)
+	require.Zero(t, ack.DelayTime)
+
+	h = NewReceivedPacketHandler(utils.DefaultLogger)
+	h.ReportHandshakeAckDelay()
+	require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.EncryptionHandshake, now, true))
+	require.NoError(t, h.ReceivedPacket(3, protocol.ECNNon, protocol.EncryptionHandshake, now.Add(time.Millisecond), true))
+	ack = h.GetAckFrame(protocol.EncryptionHandshake, now.Add(3*time.Millisecond), true)
+	require.NotNil(t, ack)
+	require.Equal(t, protocol.PacketNumber(3), ack.LargestAcked())
+	require.Equal(t, 2*time.Millisecond, ack.DelayTime)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nukilabs/http"
 	"io"
 	"log/slog"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/nukilabs/qpack"
 	"github.com/nukilabs/quic-go"
 	"github.com/nukilabs/quic-go/http3/qlog"
 	"github.com/nukilabs/quic-go/qlogwriter"
@@ -32,6 +34,11 @@ type rawConn struct {
 
 	enableDatagrams bool
 
+	decoder             *qpack.Decoder
+	qpackDynamicTable   bool        // we advertised a non-zero SETTINGS_QPACK_MAX_TABLE_CAPACITY
+	maxFieldSectionSize int         // the SETTINGS_MAX_FIELD_SECTION_SIZE we send
+	greaseFrame         GreaseFrame // the frame of a reserved type sent after the SETTINGS frame
+
 	streamMx sync.Mutex
 	streams  map[quic.StreamID]*stateTrackingStream
 
@@ -40,41 +47,89 @@ type rawConn struct {
 	rcvdQPACKDecoderStr atomic.Bool
 	controlStrHandler   func(*quic.ReceiveStream, *frameParser) // is called *after* the SETTINGS frame was parsed
 
-	// qpackEncoderStrHandler, if set, is called with the peer's QPACK encoder
-	// stream so its instructions can be fed into the QPACK dynamic table.
-	qpackEncoderStrHandler func(*quic.ReceiveStream)
-
 	onStreamsEmpty func()
 
 	settings         *Settings
 	receivedSettings chan struct{}
 
-	qlogger   qlogwriter.Recorder
-	qloggerWG sync.WaitGroup // tracks goroutines that may produce qlog events
+	qlogger          qlogwriter.Recorder
+	qloggerMx        sync.Mutex
+	qloggerProducers int // the open connection, and goroutines and calls that may produce qlog events
 }
 
 func newRawConn(
 	quicConn *quic.Conn,
 	enableDatagrams bool,
+	maxFieldSectionSize int,
+	qpackMaxTableCapacity uint64,
 	onStreamsEmpty func(),
 	controlStrHandler func(*quic.ReceiveStream, *frameParser),
 	qlogger qlogwriter.Recorder,
 	logger *slog.Logger,
 ) *rawConn {
 	c := &rawConn{
-		conn:              quicConn,
-		logger:            logger,
-		enableDatagrams:   enableDatagrams,
-		receivedSettings:  make(chan struct{}),
-		streams:           make(map[quic.StreamID]*stateTrackingStream),
-		qlogger:           qlogger,
-		onStreamsEmpty:    onStreamsEmpty,
-		controlStrHandler: controlStrHandler,
+		conn:                quicConn,
+		logger:              logger,
+		enableDatagrams:     enableDatagrams,
+		decoder:             qpack.NewDecoder(qpack.WithMaxTableCapacity(qpackMaxTableCapacity)),
+		qpackDynamicTable:   qpackMaxTableCapacity > 0,
+		maxFieldSectionSize: maxFieldSectionSize,
+		receivedSettings:    make(chan struct{}),
+		streams:             make(map[quic.StreamID]*stateTrackingStream),
+		qlogger:             qlogger,
+		qloggerProducers:    1,
+		onStreamsEmpty:      onStreamsEmpty,
+		controlStrHandler:   controlStrHandler,
 	}
 	if qlogger != nil {
-		context.AfterFunc(quicConn.Context(), c.closeQlogger)
+		context.AfterFunc(quicConn.Context(), c.RemoveQlogProducer)
 	}
 	return c
+}
+
+// ReadRequestHeader reads and decodes the request header section of hf from r.
+// A non-nil fields collects the decoded fields.
+func (c *rawConn) ReadRequestHeader(r io.Reader, hf *headersFrame, fields *[]qpack.HeaderField) (*http.Request, error) {
+	b, err := c.readFieldSection(r, hf)
+	if err != nil {
+		return nil, err
+	}
+	return requestFromHeaders(c.decoder.Decode(b), c.maxFieldSectionSize, fields)
+}
+
+// ReadResponseHeader reads and decodes the response header section of hf from r.
+// A non-nil fields collects the decoded fields.
+func (c *rawConn) ReadResponseHeader(r io.Reader, id quic.StreamID, hf *headersFrame, fields *[]qpack.HeaderField) (*http.Response, error) {
+	b, err := c.readFieldSection(r, hf)
+	if err != nil {
+		return nil, err
+	}
+	rsp := &http.Response{}
+	if err := updateResponseFromHeaders(rsp, c.decoder.DecodeForStream(int64(id), b), c.maxFieldSectionSize, fields); err != nil {
+		return nil, err
+	}
+	return rsp, nil
+}
+
+// ReadTrailer reads and decodes the trailer section of hf from r.
+// A non-nil fields collects the decoded fields.
+func (c *rawConn) ReadTrailer(r io.Reader, id quic.StreamID, hf *headersFrame, fields *[]qpack.HeaderField) (http.Header, error) {
+	b, err := c.readFieldSection(r, hf)
+	if err != nil {
+		return nil, err
+	}
+	return parseTrailers(c.decoder.DecodeForStream(int64(id), b), c.maxFieldSectionSize, fields)
+}
+
+func (c *rawConn) readFieldSection(r io.Reader, hf *headersFrame) ([]byte, error) {
+	if hf.Length > uint64(c.maxFieldSectionSize) {
+		return nil, &fieldSectionReadError{fmt.Errorf("%w: %d bytes (max: %d)", errHeadersFrameTooLarge, hf.Length, c.maxFieldSectionSize)}
+	}
+	b, err := readHeaderBlock(r, hf.Length)
+	if err != nil {
+		return nil, &fieldSectionReadError{err}
+	}
+	return b, nil
 }
 
 func (c *rawConn) OpenUniStream() (*quic.SendStream, error) {
@@ -84,8 +139,8 @@ func (c *rawConn) OpenUniStream() (*quic.SendStream, error) {
 // openControlStream opens the control stream and sends the SETTINGS frame.
 // It returns the control stream (needed by the server for sending GOAWAY later).
 func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, error) {
-	c.qloggerWG.Add(1)
-	defer c.qloggerWG.Done()
+	c.AddQlogProducer()
+	defer c.RemoveQlogProducer()
 
 	str, err := c.conn.OpenUniStream()
 	if err != nil {
@@ -93,21 +148,31 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 	}
 	b := make([]byte, 0, 64)
 	b = quicvarint.Append(b, streamTypeControlStream)
+	typeLen := len(b)
 	b = settings.Append(b)
+	settingsLen := len(b) - typeLen
+	b = appendGreaseFrame(b, c.greaseFrame)
 	if c.qlogger != nil {
+		c.qlogger.RecordEvent(qlog.StreamTypeSet{
+			Initiator:  qlog.InitiatorLocal,
+			StreamID:   str.StreamID(),
+			StreamType: qlog.StreamTypeControl,
+		})
 		sf := qlog.SettingsFrame{
 			MaxFieldSectionSize: settings.MaxFieldSectionSize,
+			Datagram:            -1,
+			ExtendedConnect:     -1,
 			Other:               maps.Clone(settings.Other),
 		}
 		if settings.Datagram {
-			sf.Datagram = new(true)
+			sf.Datagram = 1
 		}
 		if settings.ExtendedConnect {
-			sf.ExtendedConnect = new(true)
+			sf.ExtendedConnect = 1
 		}
 		c.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: str.StreamID(),
-			Raw:      qlog.RawInfo{Length: len(b)},
+			Raw:      qlog.RawInfo{Length: settingsLen, PayloadLength: qlog.OmitLength},
 			Frame:    qlog.Frame{Frame: sf},
 		})
 	}
@@ -117,12 +182,80 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 	return str, nil
 }
 
+// openQPACKStreams opens the QPACK encoder and decoder streams.
+// It must be called after openControlStream, so that the streams are numbered
+// the way browsers number them: control, QPACK encoder, QPACK decoder.
+//
+// Unless announce is set, neither stream is announced to the peer until it carries an instruction:
+// the stream type is sent along with the first one. Requests are encoded
+// without the dynamic table, so the encoder stream stays silent.
+// If announce is set, the stream types are sent right away.
+func (c *rawConn) openQPACKStreams(announce bool) {
+	if !c.qpackDynamicTable && !announce {
+		return
+	}
+	encoderStr, err := c.conn.OpenUniStream()
+	if err != nil {
+		return
+	}
+	decoderStr, err := c.conn.OpenUniStream()
+	if err != nil {
+		return
+	}
+	decoderWriter := &typedStreamWriter{str: decoderStr, streamType: streamTypeQPACKDecoderStream}
+	if announce {
+		if _, err := encoderStr.Write(quicvarint.Append(nil, streamTypeQPACKEncoderStream)); err != nil {
+			return
+		}
+		if err := decoderWriter.writeType(); err != nil {
+			return
+		}
+	}
+	if c.qpackDynamicTable {
+		c.decoder.SetDecoderStream(decoderWriter)
+	}
+}
+
+// typedStreamWriter writes the type of a unidirectional stream ahead of the first write.
+type typedStreamWriter struct {
+	str        *quic.SendStream
+	streamType uint64
+	wroteType  bool
+}
+
+// writeType writes the stream type, without waiting for the first write.
+func (w *typedStreamWriter) writeType() error {
+	if w.wroteType {
+		return nil
+	}
+	if _, err := w.str.Write(quicvarint.Append(nil, w.streamType)); err != nil {
+		return err
+	}
+	w.wroteType = true
+	return nil
+}
+
+func (w *typedStreamWriter) Write(p []byte) (int, error) {
+	if w.wroteType {
+		return w.str.Write(p)
+	}
+	b := make([]byte, 0, 8+len(p))
+	b = quicvarint.Append(b, w.streamType)
+	typeLen := len(b)
+	b = append(b, p...)
+	n, err := w.str.Write(b)
+	if n < typeLen {
+		return 0, err
+	}
+	w.wroteType = true
+	return n - typeLen, err
+}
+
 func (c *rawConn) TrackStream(str *quic.Stream) *stateTrackingStream {
 	hstr := newStateTrackingStream(str, c, func(b []byte) error { return c.sendDatagram(str.StreamID(), b) })
 
 	c.streamMx.Lock()
 	c.streams[str.StreamID()] = hstr
-	c.qloggerWG.Add(1)
 	c.streamMx.Unlock()
 	return hstr
 }
@@ -134,6 +267,16 @@ func (c *rawConn) UpdateStreamPriority(id quic.StreamID, urgency int8, increment
 	// A PRIORITY_UPDATE can arrive before its request stream. We deliberately ignore such reordered frames.
 	if str != nil {
 		str.SetPriority(urgency, incremental)
+	}
+}
+
+// RejectDatagrams makes HTTP Datagrams received for the stream abort it.
+func (c *rawConn) RejectDatagrams(id quic.StreamID) {
+	c.streamMx.Lock()
+	str := c.streams[id]
+	c.streamMx.Unlock()
+	if str != nil {
+		str.RejectDatagrams()
 	}
 }
 
@@ -149,16 +292,13 @@ func (c *rawConn) clearStream(id quic.StreamID) {
 	c.streamMx.Lock()
 	defer c.streamMx.Unlock()
 
-	if _, ok := c.streams[id]; ok {
-		delete(c.streams, id)
-		c.qloggerWG.Done()
-	}
+	delete(c.streams, id)
 	if len(c.streams) == 0 {
 		c.onStreamsEmpty()
 	}
 }
 
-func (c *rawConn) hasActiveStreams() bool {
+func (c *rawConn) HasActiveStreams() bool {
 	c.streamMx.Lock()
 	defer c.streamMx.Unlock()
 
@@ -170,8 +310,10 @@ func (c *rawConn) CloseWithError(code quic.ApplicationErrorCode, msg string) err
 }
 
 func (c *rawConn) handleUnidirectionalStream(str *quic.ReceiveStream, isServer bool) {
-	c.qloggerWG.Add(1)
-	defer c.qloggerWG.Done()
+	// HTTP/3 handles this stream, so the peer can replace it as soon as it completes.
+	str.ReleaseStreamCredit()
+	c.AddQlogProducer()
+	defer c.RemoveQlogProducer()
 
 	streamType, err := quicvarint.Read(quicvarint.NewReader(str))
 	if err != nil {
@@ -179,6 +321,14 @@ func (c *rawConn) handleUnidirectionalStream(str *quic.ReceiveStream, isServer b
 			c.logger.Debug("reading stream type on stream failed", "stream ID", str.StreamID(), "error", err)
 		}
 		return
+	}
+	if c.qlogger != nil {
+		c.qlogger.RecordEvent(qlog.StreamTypeSet{
+			Initiator:       qlog.InitiatorRemote,
+			StreamID:        str.StreamID(),
+			StreamType:      qlogStreamType(streamType),
+			StreamTypeBytes: streamType,
+		})
 	}
 	// We're only interested in the control stream here.
 	switch streamType {
@@ -188,10 +338,10 @@ func (c *rawConn) handleUnidirectionalStream(str *quic.ReceiveStream, isServer b
 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate QPACK encoder stream")
 			return
 		}
-		// Feed the encoder stream into the QPACK dynamic table, if configured.
-		// Otherwise the instructions are read and discarded.
-		if c.qpackEncoderStrHandler != nil {
-			c.qpackEncoderStrHandler(str)
+		// Feed the peer's instructions into the QPACK dynamic table.
+		// Without a dynamic table, the peer has nothing to send here.
+		if c.qpackDynamicTable {
+			c.decoder.ParseEncoderStream(str)
 		}
 		return
 	case streamTypeQPACKDecoderStream:
@@ -256,12 +406,14 @@ func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeSettingsError), "missing QUIC Datagram support")
 			return
 		}
-		c.qloggerWG.Go(func() {
+		c.AddQlogProducer()
+		go func() {
+			defer c.RemoveQlogProducer()
 			err := c.receiveDatagrams()
 			if c.logger != nil {
 				c.logger.Debug("receiving datagrams failed", "error", err)
 			}
-		})
+		}()
 	}
 
 	c.controlStrHandler(str, fp)
@@ -328,12 +480,47 @@ func (c *rawConn) ReceivedSettings() <-chan struct{} { return c.receivedSettings
 // It is only valid to call this function after the channel returned by ReceivedSettings was closed.
 func (c *rawConn) Settings() *Settings { return c.settings }
 
-// closeQlogger waits for all goroutines that may produce qlog events to finish,
-// then closes the qlogger.
-func (c *rawConn) closeQlogger() {
-	if c.qlogger == nil {
+// WaitForExtendedConnect blocks until the peer's SETTINGS were received.
+// It returns an error if the peer didn't enable Extended CONNECT.
+func (c *rawConn) WaitForExtendedConnect(ctx context.Context) error {
+	connCtx := c.conn.Context()
+	select {
+	case <-c.receivedSettings:
+	case <-connCtx.Done():
+		return context.Cause(connCtx)
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+	if !c.settings.EnableExtendedConnect {
+		return errors.New("http3: server didn't enable Extended CONNECT")
+	}
+	return nil
+}
+
+// AddQlogProducer registers a goroutine or call that may produce qlog events.
+// It returns false once the qlogger has been closed.
+func (c *rawConn) AddQlogProducer() bool {
+	c.qloggerMx.Lock()
+	defer c.qloggerMx.Unlock()
+
+	if c.qloggerProducers == 0 {
+		return false
+	}
+	c.qloggerProducers++
+	return true
+}
+
+// RemoveQlogProducer closes the qlogger when the last producer is removed.
+func (c *rawConn) RemoveQlogProducer() {
+	c.qloggerMx.Lock()
+	defer c.qloggerMx.Unlock()
+
+	if c.qloggerProducers == 0 {
 		return
 	}
-	c.qloggerWG.Wait()
-	c.qlogger.Close()
+	c.qloggerProducers--
+	if c.qloggerProducers == 0 {
+		// Closing might block until the trace was written. No producer can be added anymore.
+		go c.qlogger.Close()
+	}
 }

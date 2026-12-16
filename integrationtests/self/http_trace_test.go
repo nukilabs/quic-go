@@ -21,7 +21,8 @@ func TestHTTPClientTrace(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		w.WriteHeader(http.StatusContinue)
 	})
-	port := startHTTPServer(t, mux)
+	// This test uses real sockets, since it traces the DNS lookup and dialing of the http3.Transport.
+	port := startHTTPServer(t, newUDPConnLocalhost(t), mux)
 
 	buf := make([]byte, 1)
 	type event struct {
@@ -119,7 +120,7 @@ func TestHTTPClientTrace(t *testing.T) {
 		case "TLSHandshakeDone":
 			require.Nil(t, e.Args.(map[string]any)["err"])
 			state := e.Args.(map[string]any)["state"].(tls.ConnectionState)
-			require.Equal(t, 1, len(state.PeerCertificates))
+			require.Len(t, state.PeerCertificates, 1)
 			require.Equal(t, "localhost", state.PeerCertificates[0].DNSNames[0])
 		case "WroteHeaderField":
 			require.Equal(t, fmt.Sprintf("localhost:%d", port), e.Args.(string))

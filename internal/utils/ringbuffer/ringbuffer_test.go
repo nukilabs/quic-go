@@ -8,7 +8,7 @@ import (
 
 func TestPushPeekPop(t *testing.T) {
 	r := RingBuffer[int]{}
-	require.Equal(t, 0, len(r.ring))
+	require.Empty(t, r.ring)
 	require.Panics(t, func() { r.PopFront() })
 	r.PushBack(1)
 	r.PushBack(2)
@@ -49,6 +49,20 @@ func TestClear(t *testing.T) {
 	r.Clear()
 	require.True(t, r.Empty())
 	r.PushBack(3)
+	require.Equal(t, 3, r.PopFront())
+}
+
+func TestDeleteFunc(t *testing.T) {
+	var r RingBuffer[int]
+	r.Init(4)
+	r.PushBack(0)
+	r.PopFront()
+	for i := range 4 {
+		r.PushBack(i + 1) // wraps around
+	}
+	r.DeleteFunc(func(i int) bool { return i%2 == 0 })
+	require.Equal(t, 2, r.Len())
+	require.Equal(t, 1, r.PopFront())
 	require.Equal(t, 3, r.PopFront())
 }
 

@@ -30,8 +30,11 @@ type streamSender interface {
 	onHasStreamControlFrame(protocol.StreamID, streamControlFrameGetter)
 	updateStreamPriority(protocol.StreamID)
 	recordStreamPriorityUpdated(protocol.StreamID, int8, bool)
+	supportsResetStreamAt() bool
 	// must be called without holding the mutex that is acquired by closeForShutdown
 	onStreamCompleted(protocol.StreamID)
+	// must be called without holding the mutex that is acquired by closeForShutdown
+	onStreamCreditReleased(protocol.StreamID)
 }
 
 // Each of the both stream halves gets its own uniStreamSender.
@@ -44,6 +47,11 @@ type uniStreamSender struct {
 
 func (s *uniStreamSender) onHasStreamData(id protocol.StreamID, str *SendStream) {
 	s.streamSender.onHasStreamData(id, str)
+}
+func (s *uniStreamSender) onStreamWriteBlocked() {
+	if b, ok := s.streamSender.(interface{ onStreamWriteBlocked() }); ok {
+		b.onStreamWriteBlocked()
+	}
 }
 func (s *uniStreamSender) onStreamCompleted(protocol.StreamID) { s.onStreamCompletedImpl() }
 func (s *uniStreamSender) onHasStreamControlFrame(id protocol.StreamID, str streamControlFrameGetter) {
@@ -74,7 +82,6 @@ func newStream(
 	streamID protocol.StreamID,
 	sender streamSender,
 	flowController *streamFlowController,
-	supportsResetStreamAt bool,
 ) *Stream {
 	s := &Stream{sender: sender}
 	senderForSendStream := &uniStreamSender{
@@ -89,7 +96,7 @@ func newStream(
 			sender.onHasStreamControlFrame(streamID, s)
 		},
 	}
-	s.sendStr = newSendStream(ctx, streamID, senderForSendStream, flowController, supportsResetStreamAt)
+	s.sendStr = newSendStream(ctx, streamID, senderForSendStream, flowController)
 	senderForReceiveStream := &uniStreamSender{
 		streamSender: sender,
 		onStreamCompletedImpl: func() {
@@ -137,6 +144,7 @@ func (s *Stream) Peek(b []byte) (int, error) {
 // Write writes data to the stream.
 // Write can be made to time out using [Stream.SetWriteDeadline] or [Stream.SetDeadline].
 // If the stream was canceled, the error is a [StreamError].
+// If the stream was closed, the error is [ErrStreamClosed].
 func (s *Stream) Write(p []byte) (int, error) {
 	return s.sendStr.Write(p)
 }
@@ -193,6 +201,14 @@ func (s *Stream) Close() error {
 	return s.sendStr.Close()
 }
 
+// ReleaseStreamCredit allows the peer to open a new stream in place of this one,
+// once both directions of the stream have completed.
+// See [ReceiveStream.ReleaseStreamCredit] for more details.
+// For streams opened by us, it is a no-op.
+func (s *Stream) ReleaseStreamCredit() {
+	s.sender.onStreamCreditReleased(s.StreamID())
+}
+
 func (s *Stream) handleResetStreamFrame(frame *wire.ResetStreamFrame, rcvTime monotime.Time) error {
 	return s.receiveStr.handleResetStreamFrame(frame, rcvTime)
 }
@@ -209,20 +225,17 @@ func (s *Stream) updateSendWindow(limit protocol.ByteCount) {
 	s.sendStr.updateSendWindow(limit)
 }
 
-func (s *Stream) enableResetStreamAt() {
-	s.sendStr.enableResetStreamAt()
-}
-
-func (s *Stream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Version) (_ ackhandler.StreamFrame, _ *wire.StreamDataBlockedFrame, hasMore bool) {
+func (s *Stream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, ackhandler.Frame, sendState) {
 	return s.sendStr.popStreamFrame(maxBytes, v)
 }
 
 func (s *Stream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, ok, hasMore bool) {
-	f, ok, _ := s.sendStr.getControlFrame(now)
+	f, ok, sendHasMore := s.sendStr.getControlFrame(now)
 	if ok {
 		return f, true, true
 	}
-	return s.receiveStr.getControlFrame(now)
+	f, ok, hasMore = s.receiveStr.getControlFrame(now)
+	return f, ok, hasMore || sendHasMore
 }
 
 // SetReadDeadline sets the deadline for future [Stream.Read] calls.

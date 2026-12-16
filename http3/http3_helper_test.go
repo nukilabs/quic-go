@@ -20,11 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nukilabs/qpack"
 	"github.com/nukilabs/quic-go"
 	"github.com/nukilabs/quic-go/http3/qlog"
 	"github.com/nukilabs/quic-go/qlogwriter"
 	"github.com/nukilabs/quic-go/quicvarint"
-	"github.com/nukilabs/qpack"
 
 	"github.com/stretchr/testify/require"
 )
@@ -136,8 +136,6 @@ func getTLSClientConfig() *tls.Config { return tlsClientConfig.Clone() }
 type qlogTrace struct {
 	recorder qlogwriter.Recorder
 }
-
-func (t *qlogTrace) SupportsSchemas(schema string) bool { return true }
 
 func (t *qlogTrace) AddProducer() qlogwriter.Recorder {
 	return t.recorder
@@ -252,7 +250,6 @@ func expectStreamWriteReset(t *testing.T, str quicSendStream, errCode quic.Strea
 		t.Fatal("timeout")
 	}
 	_, err := str.Write([]byte{0})
-	require.Error(t, err)
 	var strErr *quic.StreamError
 	require.ErrorAs(t, err, &strErr)
 	require.Equal(t, errCode, strErr.ErrorCode)
@@ -262,7 +259,7 @@ func encodeRequest(t *testing.T, req *http.Request) []byte {
 	t.Helper()
 
 	var buf bytes.Buffer
-	rw := newRequestWriter(nil)
+	rw := newRequestWriter(nil, false)
 	require.NoError(t, rw.WriteRequestHeader(&buf, req, false, 0, nil))
 	if req.Body != nil {
 		body, err := io.ReadAll(req.Body)

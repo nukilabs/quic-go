@@ -16,10 +16,10 @@ import (
 	"github.com/nukilabs/http/httpguts"
 	"golang.org/x/net/idna"
 
+	"github.com/nukilabs/qpack"
 	"github.com/nukilabs/quic-go"
 	"github.com/nukilabs/quic-go/http3/qlog"
 	"github.com/nukilabs/quic-go/qlogwriter"
-	"github.com/nukilabs/qpack"
 )
 
 const bodyCopyBufferSize = 8 * 1024
@@ -31,9 +31,13 @@ type requestWriter struct {
 	pseudoHeaderOrder []string
 }
 
-func newRequestWriter(pseudoHeaderOrder []string) *requestWriter {
+func newRequestWriter(pseudoHeaderOrder []string, huffmanIfShorter bool) *requestWriter {
 	headerBuf := &bytes.Buffer{}
-	encoder := qpack.NewEncoder(headerBuf)
+	var opts []qpack.EncoderOption
+	if huffmanIfShorter {
+		opts = append(opts, qpack.WithHuffmanIfShorter())
+	}
+	encoder := qpack.NewEncoder(headerBuf, opts...)
 	return &requestWriter{
 		encoder:           encoder,
 		headerBuf:         headerBuf,
@@ -154,6 +158,9 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 	// Add content-length if we know it, or if it's a method that must have it,
 	// and accept-encoding for gzip, before sorting, so that they are emitted in
 	// their requested position in the header order.
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
 	if shouldSendReqContentLength(req.Method, contentLength) {
 		req.Header.Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	}
@@ -270,6 +277,10 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 	}
 	enumerateHeaders(func(name, value string) {
 		name = strings.ToLower(name)
+		// drop fields that HTTP/3 does not allow; names and values were validated above
+		if isForbiddenField(name, value, true) {
+			return
+		}
 		w.encoder.WriteField(qpack.HeaderField{Name: name, Value: value})
 		if traceHeaders {
 			traceWroteHeaderField(trace, name, value)
@@ -321,7 +332,7 @@ func validPseudoPath(v string) bool {
 // req.ContentLength, where 0 actually means zero (not unknown) and -1
 // means unknown.
 func actualContentLength(req *http.Request) int64 {
-	if req.Body == nil {
+	if req.Body == nil || req.Body == http.NoBody {
 		return 0
 	}
 	if req.ContentLength != 0 {
@@ -355,6 +366,10 @@ func shouldSendReqContentLength(method string, contentLength int64) bool {
 // WriteRequestTrailer writes HTTP trailers to the stream.
 // It should be called after the request body has been fully written.
 func (w *requestWriter) WriteRequestTrailer(wr io.Writer, req *http.Request, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
+	// only DATA frames can be sent on a CONNECT stream (section 4.4 of RFC 9114)
+	if req.Method == http.MethodConnect {
+		return nil
+	}
 	_, err := writeTrailers(wr, req.Trailer, streamID, qlogger)
 	return err
 }

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/nukilabs/quic-go/internal/ackhandler"
 	"github.com/nukilabs/quic-go/internal/protocol"
 	"github.com/nukilabs/quic-go/internal/qerr"
 	"github.com/nukilabs/quic-go/internal/wire"
@@ -25,6 +26,8 @@ type baseCryptoStream struct {
 
 	writeOffset protocol.ByteCount
 	writeBuf    []byte
+
+	retransmissions []*wire.CryptoFrame // lost frames, sent before new data
 }
 
 func newCryptoStream() *cryptoStream {
@@ -33,10 +36,10 @@ func newCryptoStream() *cryptoStream {
 
 func (s *baseCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
 	highestOffset := f.Offset + protocol.ByteCount(len(f.Data))
-	if maxOffset := highestOffset; maxOffset > protocol.MaxCryptoStreamOffset {
+	if maxOffset := s.queue.ReadPos() + protocol.MaxCryptoStreamBufferSize; highestOffset > maxOffset {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.CryptoBufferExceeded,
-			ErrorMessage: fmt.Sprintf("received invalid offset %d on crypto stream, maximum allowed %d", maxOffset, protocol.MaxCryptoStreamOffset),
+			ErrorMessage: fmt.Sprintf("received offset %d on crypto stream, maximum allowed %d", highestOffset, maxOffset),
 		}
 	}
 	if s.finished {
@@ -79,10 +82,35 @@ func (s *baseCryptoStream) Write(p []byte) (int, error) {
 }
 
 func (s *baseCryptoStream) HasData() bool {
-	return len(s.writeBuf) > 0
+	return len(s.retransmissions) > 0 || len(s.writeBuf) > 0
 }
 
-func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
+// popFrame returns lost frames before new data.
+func (s *baseCryptoStream) popFrame(
+	maxLen protocol.ByteCount,
+	v protocol.Version,
+	popNewFrame func(protocol.ByteCount) *wire.CryptoFrame,
+) (ackhandler.Frame, bool) {
+	var f *wire.CryptoFrame
+	if len(s.retransmissions) > 0 {
+		newFrame, needsSplit := s.retransmissions[0].MaybeSplitOffFrame(maxLen, v)
+		if needsSplit {
+			f = newFrame // nil if nothing fits
+		} else {
+			f = s.retransmissions[0]
+			s.retransmissions = s.retransmissions[1:]
+		}
+	}
+	if f == nil {
+		f = popNewFrame(maxLen)
+	}
+	if f == nil {
+		return ackhandler.Frame{}, false
+	}
+	return ackhandler.Frame{Frame: f, Handler: (*cryptoStreamAckHandler)(s)}, true
+}
+
+func (s *baseCryptoStream) popNewFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
 	f := &wire.CryptoFrame{Offset: s.writeOffset}
 	n := min(f.MaxDataLen(maxLen), protocol.ByteCount(len(s.writeBuf)))
 	if n <= 0 {
@@ -94,8 +122,22 @@ func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.Crypt
 	return f
 }
 
+type cryptoStreamAckHandler baseCryptoStream
+
+var _ ackhandler.FrameHandler = &cryptoStreamAckHandler{}
+
+func (s *cryptoStreamAckHandler) OnAcked(wire.Frame) {}
+
+func (s *cryptoStreamAckHandler) OnLost(f wire.Frame) {
+	s.retransmissions = append(s.retransmissions, f.(*wire.CryptoFrame))
+}
+
 type cryptoStream struct {
 	baseCryptoStream
+}
+
+func (s *cryptoStream) PopCryptoFrame(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.Frame, bool) {
+	return s.popFrame(maxLen, v, s.popNewFrame)
 }
 
 type clientHelloCut struct {
@@ -109,6 +151,11 @@ type initialCryptoStream struct {
 	scramble bool
 	end      protocol.ByteCount
 	cuts     [2]clientHelloCut
+
+	// layout selects how the ClientHello is laid out, see popFrames
+	layout  ClientHelloLayout
+	planned bool
+	plan    [][]cryptoRange
 }
 
 func newInitialCryptoStream(isClient bool) *initialCryptoStream {
@@ -128,10 +175,21 @@ func newInitialCryptoStream(isClient bool) *initialCryptoStream {
 	return s
 }
 
+// setLayout selects how the ClientHello is laid out. It must be called before anything is written.
+func (s *initialCryptoStream) setLayout(layout ClientHelloLayout) { s.layout = layout }
+
 func (s *initialCryptoStream) HasData() bool {
+	if s.isPlanned() {
+		// The ClientHello might be written in multiple parts.
+		// In order to lay it out, we need the entire ClientHello.
+		if !s.planned && !s.hasCompleteClientHello() {
+			return false
+		}
+		return s.baseCryptoStream.HasData()
+	}
 	// The ClientHello might be written in multiple parts.
 	// In order to correctly split the ClientHello, we need the entire ClientHello has been queued.
-	if s.scramble && s.writeOffset == 0 && s.cuts[0].start == protocol.InvalidByteCount {
+	if s.scramble && s.layout == ClientHelloDefault && s.writeOffset == 0 && s.cuts[0].start == protocol.InvalidByteCount {
 		return false
 	}
 	return s.baseCryptoStream.HasData()
@@ -139,7 +197,7 @@ func (s *initialCryptoStream) HasData() bool {
 
 func (s *initialCryptoStream) Write(p []byte) (int, error) {
 	s.writeBuf = append(s.writeBuf, p...)
-	if !s.scramble {
+	if !s.scramble || s.layout != ClientHelloDefault {
 		return len(p), nil
 	}
 	if s.cuts[0].start == protocol.InvalidByteCount {
@@ -179,9 +237,16 @@ func (s *initialCryptoStream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
-	if !s.scramble {
-		return s.baseCryptoStream.PopCryptoFrame(maxLen)
+func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.Frame, bool) {
+	if s.isPlanned() {
+		return s.popFrame(maxLen, v, s.popPlannedNewFrame)
+	}
+	return s.popFrame(maxLen, v, s.popNewFrame)
+}
+
+func (s *initialCryptoStream) popNewFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
+	if !s.scramble || s.layout != ClientHelloDefault {
+		return s.baseCryptoStream.popNewFrame(maxLen)
 	}
 
 	// send out the skipped parts

@@ -15,8 +15,8 @@ import (
 
 	"github.com/nukilabs/quic-go"
 	"github.com/nukilabs/quic-go/http3"
-	"github.com/nukilabs/quic-go/http3/qlog"
 	"github.com/nukilabs/quic-go/internal/testdata"
+	"github.com/nukilabs/quic-go/qlog"
 )
 
 type binds []string

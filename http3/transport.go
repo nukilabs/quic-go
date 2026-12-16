@@ -41,6 +41,7 @@ type clientConn interface {
 	OpenRequestStream(context.Context) (*RequestStream, error)
 	RoundTrip(*http.Request) (*http.Response, error)
 	handleUnidirectionalStream(*quic.ReceiveStream)
+	hasActiveStreams() bool
 }
 
 type roundTripperWithCount struct {
@@ -53,11 +54,24 @@ type roundTripperWithCount struct {
 	useCount atomic.Int64
 }
 
+// IsIdle reports whether no request is using the connection.
+func (r *roundTripperWithCount) IsIdle() bool {
+	if r.useCount.Load() > 0 {
+		return false
+	}
+	select {
+	case <-r.dialing:
+		return r.clientConn == nil || !r.clientConn.hasActiveStreams()
+	default:
+		return true
+	}
+}
+
 func (r *roundTripperWithCount) Close() error {
 	r.cancel()
 	<-r.dialing
 	if r.conn != nil {
-		return r.conn.CloseWithError(0, "")
+		return r.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
 	}
 	return nil
 }
@@ -95,6 +109,28 @@ type Transport struct {
 	// fields (:authority, :method, :path, :scheme, :protocol) are sent.
 	// If nil, the default order is used.
 	PseudoHeaderOrder []string
+
+	// GreaseFrame selects the frame of a reserved frame type that the client
+	// sends right after its SETTINGS frame. By default, no such frame is sent.
+	GreaseFrame GreaseFrame
+
+	// MaxPushID is the push ID of the MAX_PUSH_ID frame that the client sends after its SETTINGS frame,
+	// in a packet of its own. Pushes are not supported: the frame is only sent to match clients that do.
+	// If zero, no such frame is sent.
+	MaxPushID uint64
+
+	// PriorityUpdates selects if and how the client sends PRIORITY_UPDATE frames.
+	// By default, none are sent.
+	PriorityUpdates PriorityUpdates
+
+	// AnnounceQPACKStreams makes the client send the stream types of the QPACK encoder and decoder streams
+	// along with the SETTINGS frame, like Firefox does. By default, like Chromium, the client
+	// doesn't send anything on these streams until there's an instruction to send.
+	AnnounceQPACKStreams bool
+
+	// HuffmanIfShorter makes the client Huffman-encode a string in a header section
+	// only if that makes it shorter, like browsers do. By default, every string is Huffman-encoded.
+	HuffmanIfShorter bool
 
 	// MaxResponseHeaderBytes specifies a limit on how many response bytes are
 	// allowed in the server's response header.
@@ -136,6 +172,16 @@ var (
 	ErrTransportClosed = errors.New("http3: transport is closed")
 )
 
+func (t *Transport) wireOptions() wireOptions {
+	return wireOptions{
+		greaseFrame:          t.GreaseFrame,
+		maxPushID:            t.MaxPushID,
+		priorityUpdates:      t.PriorityUpdates,
+		huffmanIfShorter:     t.HuffmanIfShorter,
+		announceQPACKStreams: t.AnnounceQPACKStreams,
+	}
+}
+
 func (t *Transport) init() error {
 	if t.newClientConn == nil {
 		t.newClientConn = func(conn *quic.Conn) clientConn {
@@ -145,6 +191,7 @@ func (t *Transport) init() error {
 				t.AdditionalSettings,
 				t.AdditionalSettingsOrder,
 				t.PseudoHeaderOrder,
+				t.wireOptions(),
 				t.MaxResponseHeaderBytes,
 				t.DisableCompression,
 				t.Logger,
@@ -154,19 +201,22 @@ func (t *Transport) init() error {
 	if t.QUICConfig == nil {
 		t.QUICConfig = defaultQuicConfig.Clone()
 		t.QUICConfig.EnableDatagrams = t.EnableDatagrams
+	} else {
+		t.QUICConfig = t.QUICConfig.Clone()
 	}
 	if t.EnableDatagrams && !t.QUICConfig.EnableDatagrams {
 		return errors.New("HTTP Datagrams enabled, but QUIC Datagrams disabled")
 	}
 	if len(t.QUICConfig.Versions) == 0 {
-		t.QUICConfig = t.QUICConfig.Clone()
 		t.QUICConfig.Versions = []quic.Version{quic.SupportedVersions()[0]}
 	}
 	if len(t.QUICConfig.Versions) != 1 {
 		return errors.New("can only use a single QUIC version for dialing a HTTP/3 connection")
 	}
+	// RFC 9114, Section 6.1 requires closing the connection when the server opens a bidirectional stream.
+	// Disallowing them makes QUIC do that, saving a goroutine per connection that would accept them.
 	if t.QUICConfig.MaxIncomingStreams == 0 {
-		t.QUICConfig.MaxIncomingStreams = -1 // don't allow any bidirectional streams
+		t.QUICConfig.MaxIncomingStreams = -1
 	}
 	if t.Dial == nil {
 		udpConn, err := net.ListenUDP("udp", nil)
@@ -237,6 +287,7 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	if err != nil {
 		return nil, err
 	}
+	defer cl.useCount.Add(-1)
 
 	select {
 	case <-cl.dialing:
@@ -248,7 +299,6 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 		t.removeClient(hostname)
 		return nil, cl.dialErr
 	}
-	defer cl.useCount.Add(-1)
 	traceGotConn(trace, cl.conn, isReused)
 	rsp, err := cl.clientConn.RoundTrip(req)
 	if err != nil {
@@ -323,7 +373,9 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 		if onlyCached {
 			return nil, false, ErrNoCachedConn
 		}
-		ctx, cancel := context.WithCancel(ctx)
+		// The dial is shared by all requests to this host,
+		// so it must not be canceled when the first request is canceled.
+		ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		cl = &roundTripperWithCount{
 			dialing: make(chan struct{}),
 			cancel:  cancel,
@@ -455,6 +507,7 @@ func (t *Transport) NewClientConn(conn *quic.Conn) *ClientConn {
 		t.AdditionalSettings,
 		t.AdditionalSettingsOrder,
 		t.PseudoHeaderOrder,
+		t.wireOptions(),
 		t.MaxResponseHeaderBytes,
 		t.DisableCompression,
 		t.Logger,
@@ -483,6 +536,7 @@ func (t *Transport) NewRawClientConn(conn *quic.Conn) *RawClientConn {
 			t.AdditionalSettings,
 			t.AdditionalSettingsOrder,
 			t.PseudoHeaderOrder,
+			t.wireOptions(),
 			t.MaxResponseHeaderBytes,
 			t.DisableCompression,
 			t.Logger,
@@ -493,6 +547,9 @@ func (t *Transport) NewRawClientConn(conn *quic.Conn) *RawClientConn {
 // Close closes the QUIC connections that this Transport has used.
 // A Transport cannot be used after it has been closed.
 func (t *Transport) Close() error {
+	// wait for a concurrent init, and prevent it from running later
+	t.initOnce.Do(func() { t.initErr = ErrTransportClosed })
+
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	for _, cl := range t.clients {
@@ -544,14 +601,14 @@ func isNotToken(r rune) bool {
 }
 
 // CloseIdleConnections closes any QUIC connections in the transport's pool that are currently idle.
-// An idle connection is one that was previously used for requests but is now sitting unused.
+// A connection is idle once all requests on it have finished, including reading or closing their response bodies.
 // This method does not interrupt any connections currently in use.
 // It also does not affect connections obtained via [Transport.NewClientConn].
 func (t *Transport) CloseIdleConnections() {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	for hostname, cl := range t.clients {
-		if cl.useCount.Load() == 0 {
+		if cl.IsIdle() {
 			cl.Close()
 			delete(t.clients, hostname)
 		}

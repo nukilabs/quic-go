@@ -40,7 +40,6 @@ func TestConnectionCloseRetransmission(t *testing.T) {
 		settings := simnet.NodeBiDiLinkSettings{Latency: rtt / 2}
 		clientConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}, settings)
 		serverConn := n.NewEndpoint(serverAddr, settings)
-		require.NoError(t, n.Start())
 		defer n.Close()
 
 		tr := &quic.Transport{Conn: serverConn}
@@ -201,7 +200,6 @@ func testTransportClose(t *testing.T, conn net.PacketConn, closeFn func(), expec
 
 	select {
 	case err := <-errChan:
-		require.Error(t, err)
 		require.ErrorIs(t, err, quic.ErrTransportClosed)
 		if expectedErr != nil {
 			require.ErrorIs(t, err, expectedErr)
@@ -214,7 +212,6 @@ func testTransportClose(t *testing.T, conn net.PacketConn, closeFn func(), expec
 	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(50*time.Millisecond))
 	defer cancel()
 	_, err := tr.Dial(ctx, server.LocalAddr(), &tls.Config{}, getQuicConfig(nil))
-	require.Error(t, err)
 	require.ErrorIs(t, err, quic.ErrTransportClosed)
 	if expectedErr != nil {
 		require.ErrorIs(t, err, expectedErr)
@@ -222,7 +219,6 @@ func testTransportClose(t *testing.T, conn net.PacketConn, closeFn func(), expec
 
 	// it's not possible to create new listeners
 	_, err = tr.Listen(&tls.Config{}, nil)
-	require.Error(t, err)
 	require.ErrorIs(t, err, quic.ErrTransportClosed)
 	if expectedErr != nil {
 		require.ErrorIs(t, err, expectedErr)

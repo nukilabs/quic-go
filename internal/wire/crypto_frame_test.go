@@ -29,7 +29,7 @@ func TestParseCryptoFrameErrorsOnEOFs(t *testing.T) {
 	require.Equal(t, len(data), l)
 	for i := range data {
 		_, _, err := parseCryptoFrame(data[:i], protocol.Version1)
-		require.Equal(t, io.EOF, err)
+		require.ErrorIs(t, err, io.EOF)
 	}
 }
 
@@ -45,7 +45,7 @@ func TestWriteCryptoFrame(t *testing.T) {
 	expected = append(expected, encodeVarInt(6)...)        // length
 	expected = append(expected, []byte("foobar")...)
 	require.Equal(t, expected, b)
-	require.Equal(t, int(f.Length(protocol.Version1)), len(b))
+	require.Len(t, b, int(f.Length(protocol.Version1)))
 }
 
 func TestCryptoFrameMaxDataLength(t *testing.T) {
@@ -77,15 +77,16 @@ func TestCryptoFrameMaxDataLength(t *testing.T) {
 			frameOneByteTooSmallCounter++
 			continue
 		}
-		require.Equal(t, i, len(b))
+		require.Len(t, b, i)
 	}
 	require.Equal(t, 1, frameOneByteTooSmallCounter)
 }
 
 func TestCryptoFrameSplitting(t *testing.T) {
+	data := []byte("foobar")
 	f := &CryptoFrame{
 		Offset: 0x1337,
-		Data:   []byte("foobar"),
+		Data:   data,
 	}
 	hdrLen := f.Length(protocol.Version1) - 6
 	new, needsSplit := f.MaybeSplitOffFrame(hdrLen+3, protocol.Version1)
@@ -94,6 +95,9 @@ func TestCryptoFrameSplitting(t *testing.T) {
 	require.Equal(t, protocol.ByteCount(0x1337), new.Offset)
 	require.Equal(t, []byte("bar"), f.Data)
 	require.Equal(t, protocol.ByteCount(0x1337+3), f.Offset)
+	// the split-off frame doesn't use the original buffer
+	data[0] = 'x'
+	require.Equal(t, []byte("foo"), new.Data)
 }
 
 func TestCryptoFrameNoSplitWhenEnoughSpace(t *testing.T) {

@@ -73,7 +73,7 @@ func TestParseStreamFrameRejectsLongFrames(t *testing.T) {
 	data = append(data, encodeVarInt(uint64(protocol.MaxPacketBufferSize)+1)...) // data length
 	data = append(data, make([]byte, protocol.MaxPacketBufferSize+1)...)
 	_, _, err := ParseStreamFrame(data, 0x8^0x2, protocol.Version1)
-	require.Equal(t, io.EOF, err)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestParseStreamFrameRejectsFramesExceedingRemainingSize(t *testing.T) {
@@ -81,7 +81,7 @@ func TestParseStreamFrameRejectsFramesExceedingRemainingSize(t *testing.T) {
 	data = append(data, encodeVarInt(7)...) // data length
 	data = append(data, []byte("foobar")...)
 	_, _, err := ParseStreamFrame(data, 0x8^0x2, protocol.Version1)
-	require.Equal(t, io.EOF, err)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestParseStreamFrameErrorsOnEOFs(t *testing.T) {
@@ -100,12 +100,12 @@ func TestParseStreamFrameErrorsOnEOFs(t *testing.T) {
 
 func TestParseStreamUsesBufferForLongFrames(t *testing.T) {
 	data := encodeVarInt(0x12345) // stream ID
-	data = append(data, bytes.Repeat([]byte{'f'}, protocol.MinStreamFrameBufferSize)...)
+	data = append(data, bytes.Repeat([]byte{'f'}, MinStreamFrameBufferSize)...)
 	frame, l, err := ParseStreamFrame(data, 0x8, protocol.Version1)
 	require.NoError(t, err)
 	require.Equal(t, protocol.StreamID(0x12345), frame.StreamID)
-	require.Equal(t, bytes.Repeat([]byte{'f'}, protocol.MinStreamFrameBufferSize), frame.Data)
-	require.Equal(t, protocol.ByteCount(protocol.MinStreamFrameBufferSize), frame.DataLen())
+	require.Equal(t, bytes.Repeat([]byte{'f'}, MinStreamFrameBufferSize), frame.Data)
+	require.Equal(t, protocol.ByteCount(MinStreamFrameBufferSize), frame.DataLen())
 	require.False(t, frame.Fin)
 	require.True(t, frame.fromPool)
 	require.Equal(t, len(data), l)
@@ -114,12 +114,12 @@ func TestParseStreamUsesBufferForLongFrames(t *testing.T) {
 
 func TestParseStreamDoesNotUseBufferForShortFrames(t *testing.T) {
 	data := encodeVarInt(0x12345) // stream ID
-	data = append(data, bytes.Repeat([]byte{'f'}, protocol.MinStreamFrameBufferSize-1)...)
+	data = append(data, bytes.Repeat([]byte{'f'}, MinStreamFrameBufferSize-1)...)
 	frame, l, err := ParseStreamFrame(data, 0x8, protocol.Version1)
 	require.NoError(t, err)
 	require.Equal(t, protocol.StreamID(0x12345), frame.StreamID)
-	require.Equal(t, bytes.Repeat([]byte{'f'}, protocol.MinStreamFrameBufferSize-1), frame.Data)
-	require.Equal(t, protocol.ByteCount(protocol.MinStreamFrameBufferSize-1), frame.DataLen())
+	require.Equal(t, bytes.Repeat([]byte{'f'}, MinStreamFrameBufferSize-1), frame.Data)
+	require.Equal(t, protocol.ByteCount(MinStreamFrameBufferSize-1), frame.DataLen())
 	require.False(t, frame.Fin)
 	require.False(t, frame.fromPool)
 	require.Equal(t, len(data), l)
@@ -137,7 +137,7 @@ func TestWriteStreamFrameWithoutOffset(t *testing.T) {
 	expected = append(expected, encodeVarInt(0x1337)...) // stream ID
 	expected = append(expected, []byte("foobar")...)
 	require.Equal(t, expected, b)
-	require.Equal(t, int(f.Length(protocol.Version1)), len(b))
+	require.Len(t, b, int(f.Length(protocol.Version1)))
 }
 
 func TestWriteStreamFrameWithOffset(t *testing.T) {
@@ -153,7 +153,7 @@ func TestWriteStreamFrameWithOffset(t *testing.T) {
 	expected = append(expected, encodeVarInt(0x123456)...) // offset
 	expected = append(expected, []byte("foobar")...)
 	require.Equal(t, expected, b)
-	require.Equal(t, int(f.Length(protocol.Version1)), len(b))
+	require.Len(t, b, int(f.Length(protocol.Version1)))
 }
 
 func TestWriteStreamFrameWithFIN(t *testing.T) {
@@ -168,7 +168,7 @@ func TestWriteStreamFrameWithFIN(t *testing.T) {
 	expected = append(expected, encodeVarInt(0x1337)...)   // stream ID
 	expected = append(expected, encodeVarInt(0x123456)...) // offset
 	require.Equal(t, expected, b)
-	require.Equal(t, int(f.Length(protocol.Version1)), len(b))
+	require.Len(t, b, int(f.Length(protocol.Version1)))
 }
 
 func TestWriteStreamFrameWithDataLength(t *testing.T) {
@@ -184,7 +184,7 @@ func TestWriteStreamFrameWithDataLength(t *testing.T) {
 	expected = append(expected, encodeVarInt(6)...)      // data length
 	expected = append(expected, []byte("foobar")...)
 	require.Equal(t, expected, b)
-	require.Equal(t, int(f.Length(protocol.Version1)), len(b))
+	require.Len(t, b, int(f.Length(protocol.Version1)))
 }
 
 func TestWriteStreamFrameWithDataLengthAndOffset(t *testing.T) {
@@ -202,7 +202,7 @@ func TestWriteStreamFrameWithDataLengthAndOffset(t *testing.T) {
 	expected = append(expected, encodeVarInt(6)...)        // data length
 	expected = append(expected, []byte("foobar")...)
 	require.Equal(t, expected, b)
-	require.Equal(t, int(f.Length(protocol.Version1)), len(b))
+	require.Len(t, b, int(f.Length(protocol.Version1)))
 }
 
 func TestWriteStreamFrameEmptyFrameWithoutFIN(t *testing.T) {
@@ -235,7 +235,7 @@ func TestStreamMaxDataLength(t *testing.T) {
 		f.Data = data[:int(maxDataLen)]
 		b, err := f.Append(nil, protocol.Version1)
 		require.NoError(t, err)
-		require.Equal(t, i, len(b))
+		require.Len(t, b, i)
 	}
 }
 
@@ -269,7 +269,7 @@ func TestStreamMaxDataLengthWithDataLenPresent(t *testing.T) {
 			frameOneByteTooSmallCounter++
 			continue
 		}
-		require.Equal(t, i, len(b))
+		require.Len(t, b, i)
 	}
 	require.Equal(t, 1, frameOneByteTooSmallCounter)
 }
@@ -290,6 +290,15 @@ func TestStreamSplitting(t *testing.T) {
 	require.Equal(t, []byte("foo"), frame.Data)
 	require.Equal(t, protocol.ByteCount(0x100+3), f.Offset)
 	require.Equal(t, []byte("bar"), f.Data)
+	// small remainders don't use a pooled buffer
+	require.Less(t, cap(f.Data), MinStreamFrameBufferSize)
+	// large remainders do
+	f.Data = bytes.Repeat([]byte("foobar"), 100)
+	_, needsSplit = f.MaybeSplitOffFrame(f.Length(protocol.Version1)-300, protocol.Version1)
+	require.True(t, needsSplit)
+	require.Equal(t, bytes.Repeat([]byte("foobar"), 50), f.Data)
+	require.Equal(t, protocol.MaxPacketBufferSize, cap(f.Data))
+	require.NotPanics(t, f.PutBack)
 }
 
 func TestStreamSplittingNoSplitForShortFrame(t *testing.T) {
