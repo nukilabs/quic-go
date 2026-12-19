@@ -219,6 +219,9 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 			if strings.EqualFold(kv.Key, "host") {
 				// Host is :authority, already sent.
 				continue
+			} else if req.HeaderExcluded(3, kv.Key) {
+				// The request keeps this field off HTTP/3.
+				continue
 			} else if strings.EqualFold(kv.Key, "connection") || strings.EqualFold(kv.Key, "proxy-connection") ||
 				strings.EqualFold(kv.Key, "transfer-encoding") || strings.EqualFold(kv.Key, "upgrade") ||
 				strings.EqualFold(kv.Key, "keep-alive") {

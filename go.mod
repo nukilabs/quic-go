@@ -3,7 +3,7 @@ module github.com/nukilabs/quic-go
 go 1.27
 
 require (
-	github.com/nukilabs/http v1.4.0
+	github.com/nukilabs/http v1.5.0
 	github.com/nukilabs/qpack v0.8.0
 	github.com/nukilabs/utls v1.5.0
 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
